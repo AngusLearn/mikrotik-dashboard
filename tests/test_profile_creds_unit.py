@@ -87,10 +87,35 @@ check("typing a new password still rotates it", secret(A) == "rotated-pw",
 check("flat config mirrors the ACTIVE profile, not the last thing typed",
       server.load_config()["password"] == secret(server.load_config()["active"]))
 
+def why(r):
+    """Message from a JSONResponse the endpoint rejected with."""
+    try:
+        return json.loads(r.body)
+    except Exception:
+        return r if isinstance(r, dict) else {}
+
+
 lst = server.api_profiles_list()
 check("the profile list carries the port, so the edit form can prefill it",
       all("port" in p for p in lst["profiles"]))
 check("and never a password", "password" not in json.dumps(lst))
+
+# --- nothing that cannot connect may be created at all -----------------------
+# This is what "delete the router, upload the .crt, press Save" used to do: the
+# form invented 192.0.2.1 (the documentation example) as the IP and stored an
+# inert profile with no username, which the board then showed as an offline
+# router that would never connect and never explain itself.
+r = save(host="", user="")
+check("an empty Save creates no phantom router",
+      getattr(r, "status_code", None) == 400
+      and "192.0.2.1" not in server.load_config()["profiles"], why(r).get("error"))
+r = save(host="192.0.2.1", user="")
+check("a router without a username is refused rather than stored looking offline",
+      getattr(r, "status_code", None) == 400
+      and "192.0.2.1" not in server.load_config()["profiles"], why(r).get("error"))
+check("and the message names what is missing", "username" in why(r).get("error", ""))
+check("refusing changed nothing else",
+      secret(A) == "rotated-pw" and secret(B) == PW_B)
 
 print()
 if fails:

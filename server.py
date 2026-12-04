@@ -2345,6 +2345,13 @@ async def api_profiles_delete(request: Request):
 async def api_config(request: Request):
     body = await request.json()
     cfg = load_config()
+    # A profile is an address plus a username; without both there is nothing to
+    # connect to, and saving one anyway used to leave an inert "router" on the
+    # board forever. (The form once defaulted a blank IP to the documentation
+    # example 192.0.2.1, so one accidental empty Save invented a fake router.)
+    if not str(body.get("host") if "host" in body else cfg.get("host") or "").strip():
+        return JSONResponse({"ok": False, "error": "router IP is required — a "
+                             "certificate on its own is not a router"}, 400)
     for k in ("host", "user", "password", "allow_control", "interval_seconds"):
         if k in body:
             cfg[k] = body[k]
@@ -2387,6 +2394,12 @@ async def api_config(request: Request):
     # empty user as "retire", so the router would silently go offline
     if not str(prof.get("user") or "").strip() and prev.get("user"):
         prof["user"] = prev["user"]
+    # An existing profile may keep its stored username (the box can be cleared by
+    # accident), but nothing that cannot connect may be created at all: an empty
+    # profile sat on the board as an offline "router" with no way to tell why.
+    if not str(prof.get("user") or "").strip():
+        return JSONResponse({"ok": False, "error":
+                             f"{name} needs a username to connect with"}, 400)
     pro[name] = prof
     cfg["user"], cfg["password"] = prof.get("user"), prof.get("password")
     cfg["active"] = name

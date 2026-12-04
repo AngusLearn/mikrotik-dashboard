@@ -1145,8 +1145,13 @@ $('#a-caf').onchange=async e=>{
  box.textContent=`✓ ${j.file} — ${c.subject}, expires ${c.expires} (${c.days_left}d)`+
   (verdict?' · '+verdict:'')+(j.warn?'\n⚠ '+j.warn:j.note?'\n· '+j.note:'');};
 $('#a-save').onclick=async()=>{
- const body={host:$('#a-host').value||'192.0.2.1',user:$('#a-user').value,
-  tls:$('#a-tls').checked};
+ // No invented defaults: a blank IP used to fall back to the documentation
+ // example 192.0.2.1 and create a fake router that could never connect.
+ const h=$('#a-host').value.trim();
+ if(!h){showErr($('#a-ca').value.trim()
+   ?'The certificate is installed — now type the router IP it belongs to, and the username.'
+   :'Enter the router IP and username to add a router.');return}
+ const body={host:h,user:$('#a-user').value.trim(),tls:$('#a-tls').checked};
  // port is always sent explicitly: an omitted one would silently inherit the
 // previous profile's value, which is exactly how tls ends up on 8728
  body.port=$('#a-port').value.trim()||(body.tls?8729:8728);
