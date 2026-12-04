@@ -1,6 +1,33 @@
 # Changelog
 
 ## 2026-12-04
+21. **Encrypted router connection via RouterOS `api-ssl`** — even with the browser
+    leg on HTTPS, the dashboard→router half was plaintext: the RouterOS login and
+    all telemetry crossed the LAN readable by anything on the wire (measured here:
+    8728 answers in the clear). A profile can now connect over `api-ssl` (TLS,
+    port 8729): new per-profile `tls` flag in `_PROFILE_KEYS`, so it is saved,
+    switched and diffed like host/user/password — flipping it reconnects that one
+    sampler only, and one router can be on TLS while another stays on 8728.
+    `router_ssl_wrapper()` hands librouteros an `ssl_wrapper` with `CERT_NONE`
+    (RouterOS presents a self-signed cert), sends no SNI, and logs the
+    certificate's SHA-256 at connect as the only usable handle, since the
+    certificate is deliberately NOT verified: encryption without authentication,
+    and a changed fingerprint in the log is the signal that something else
+    answered. `/api/config` coerces `port` (a string port would break every poll)
+    and rejects junk with 400; the UI gains a port field + "encrypted (api-ssl)"
+    checkbox that auto-fills 8729 without overwriting a typed port, always sends
+    the port explicitly (an omitted one would silently inherit the previous
+    profile's value — exactly how tls ends up pointed at 8728), and marks locked
+    profiles 🔒 in the list. Defaults untouched: `tls: false`, port 8728, so
+    nobody's working install changes behaviour. Discovered while testing that an
+    `api-ssl` service with **no certificate bound** offers only anonymous DH, so
+    every normal client handshake fails with alert 40 (`ADH-AES256-SHA256` under
+    `SECLEVEL=0` was the only suite the routers accepted) — hence the README
+    pre-flight `openssl s_client` check and the router-side
+    `/certificate add ... key-usage=tls-server` + `api-ssl certificate=` lines.
+    New `tests/test_api_ssl_unit.py`: 19 checks incl. a real TLS handshake against
+    an untrusted self-signed cert and fingerprint logging.
+
 20. **HTTPS, terminated by the app itself — post-quantum key exchange included**
     — the browser leg was cleartext HTTP (login password, session cookie and every
     page readable to anything on the LAN), and the 3 Dec 2026 NSA/NIST/industry PQC

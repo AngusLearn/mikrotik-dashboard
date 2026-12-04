@@ -41,6 +41,10 @@ log = logging.getLogger("mtmon")
 DEFAULT_CONFIG = {
     "host": "192.0.2.1",
     "port": 8728,
+    # tls=true talks to the router over RouterOS `api-ssl` (its own TLS service,
+    # normally port 8729) instead of the plaintext API on 8728. Needs a
+    # certificate bound on the router: /ip service set api-ssl certificate=<name>
+    "tls": False,
     "user": "",
     "password": "",
     "interval_seconds": 3,
@@ -53,7 +57,7 @@ DEFAULT_CONFIG = {
 }
 
 # keys a profile (and the flat active config) carries for connecting
-_PROFILE_KEYS = ("host", "user", "password", "port")
+_PROFILE_KEYS = ("host", "user", "password", "port", "tls")
 
 
 def load_config() -> dict:
@@ -500,6 +504,45 @@ def topo_group_devices(devices_out, key):
     return nets
 
 
+def router_ssl_fingerprint(api) -> str:
+    """SHA-256 of the router's TLS certificate, for the log. The certificate is
+    not verified (RouterOS presents a self-signed one), so the fingerprint is the
+    only handle you have: note it once, and a different one in the logs later
+    means something other than your router answered."""
+    try:
+        proto = getattr(api, "protocol", None)
+        sock = getattr(proto, "sock", None) or getattr(proto, "stream", None)
+        der = sock.getpeercert(True) if hasattr(sock, "getpeercert") else None
+        if not der:
+            return "unavailable"
+        return hashlib.sha256(der).hexdigest().upper()
+    except Exception as e:
+        return f"unavailable ({e})"
+
+
+def router_ssl_wrapper(host: str):
+    """ssl_wrapper for librouteros: encrypts the router leg over api-ssl without
+    verifying the certificate.
+
+    RouterOS api-ssl needs a certificate bound on the router
+    (`/ip service set api-ssl certificate=api-cert`); with none bound it offers
+    only anonymous-DH ciphersuites, which Python refuses — so a failing
+    handshake usually means the router side is not set up, not this code.
+    Unverified TLS still beats plaintext (a passive tap no longer reads the router
+    password), but it cannot tell your router from an attacker with LAN position:
+    that is what the logged fingerprint is for. No SNI is sent: RouterOS has no
+    use for it and older builds are unhappy about it.
+    """
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    def wrap(sock):
+        return ctx.wrap_socket(sock)
+
+    return wrap
+
+
 class RouterMonitor(threading.Thread):
     """One sampler thread per router profile. Owns its API connection, its
     last-good cache, its live view (STATE[profile]) and its history bucket —
@@ -544,16 +587,26 @@ class RouterMonitor(threading.Thread):
     def connect(self, creds: dict) -> None:
         from librouteros import connect
 
+        tls = bool(creds.get("tls"))
+        port = int(creds["port"])
+        kw = {"ssl_wrapper": router_ssl_wrapper(creds["host"])} if tls else {}
         self.api = connect(
             host=creds["host"],
-            port=int(creds["port"]),
+            port=port,
             username=creds["user"],
             password=creds["password"],
             timeout=8,
+            **kw,
         )
         # force a round trip so bad auth fails here
         if api_fetch_all(self.api, "/system/resource") is None:
             raise RuntimeError("router api round-trip failed")
+        if tls:
+            log.info("encrypted api-ssl to %s:%s (certificate NOT verified, sha256 %s)",
+                     creds["host"], port, router_ssl_fingerprint(self.api))
+            if port == 8728:
+                log.warning("tls=true but port 8728 — api-ssl normally listens on "
+                            "8729 (/ip service print shows which)")
         log.info("connected to RouterOS at %s (profile %s)",
                  creds["host"], self.profile or "default")
 
@@ -2067,6 +2120,7 @@ def api_profiles_list():
     save_config(cfg)  # persist any migration
     return {"profiles": [{"name": n, "host": p.get("host", ""),
                           "user": p.get("user", ""),
+                          "tls": bool(p.get("tls")),
                           "connected": connected_of(n)}
                          for n, p in cfg.get("profiles", {}).items()],
             "active": cfg.get("active", "")}
@@ -2118,6 +2172,13 @@ async def api_config(request: Request):
     for k in ("host", "user", "password", "allow_control", "interval_seconds"):
         if k in body:
             cfg[k] = body[k]
+    if "port" in body:                      # not simply copied: a junk port would
+        try:                                # break the sampler on every poll
+            cfg["port"] = min(65535, max(1, int(body["port"])))
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": "port must be a number"}, 400)
+    if "tls" in body:
+        cfg["tls"] = bool(body["tls"])
     # every saved credential set becomes a named profile (host is the name),
     # so an existing router can be switched back to without retyping anything
     name = str(body.get("name") or cfg.get("host") or "router")

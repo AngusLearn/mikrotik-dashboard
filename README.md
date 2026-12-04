@@ -183,6 +183,57 @@ fixed on the router: enable `/ip service set api-ssl disabled=no` (port 8729)
 and use TLS there too. HTTPS on the browser side and the router side are
 independent halves of the same path.
 
+## Encrypted router connection (`api-ssl`, port 8729)
+
+HTTPS on the browser side does not protect the second half of the path: by
+default the dashboard talks to RouterOS over the **plaintext** API on 8728, so
+the router login and every reading cross your LAN in the clear. RouterOS also
+has `api-ssl` (TLS, normally port 8729) — this dashboard can use it.
+
+**1. Router side, once per router (admin, e.g. Winbox terminal):**
+
+```
+/certificate add name=api-cert common-name=mikrotik-api key-size=2048 days-valid=3650 key-usage=tls-server
+/ip service set api-ssl certificate=api-cert
+/ip service set api-ssl disabled=yes; :delay 1; /ip service set api-ssl disabled=no
+```
+
+Without a bound certificate `api-ssl` offers only anonymous-DH cipher suites —
+encrypted but unauthenticated, and refused by every modern client, so the
+handshake simply fails. Check it from the dashboard host before enabling it
+here:
+
+```bash
+echo | openssl s_client -connect <router-ip>:8729 2>/dev/null | grep -E "Cipher is|subject="
+#   ECDHE-RSA-... + a subject  → ready
+#   Cipher is (NONE)           → no certificate bound yet
+```
+
+**2. Dashboard side:** **⚙ Router** → *Add / update router* → re-enter the
+router IP and tick **encrypted (api-ssl)**. The port fills in as 8729; leave the
+password blank to keep the stored one. The switch is per profile, so one router
+can be on TLS while another stays on 8728, and existing profiles are untouched
+until you tick it. Connected profiles show 🔒 api-ssl in the list, and the log
+records each connection:
+
+```
+encrypted api-ssl to 192.168.1.1:8729 (certificate NOT verified, sha256 9A2B…)
+```
+
+**3. Optional — close the plaintext door:** once the log shows the 🔒 connection
+working, `/ip service set api disabled=yes` stops 8728 entirely (Winbox on 8291
+keeps working; anything else you run against the API on 8728 would need
+updating).
+
+Two honest limits. The certificate is **not verified** (RouterOS ships a
+self-signed one), so this gives encryption without authentication — a passive tap
+can no longer read the password, but an attacker already sitting on your LAN
+could still impersonate a router. The logged `sha256` fingerprint is your check:
+note it once, and a different fingerprint in the log means something else
+answered. And this leg is most likely TLS 1.2, so unlike the browser leg it gets
+no post-quantum key exchange — the win here is that the credentials stop
+travelling in cleartext.
+
 ## ⚠️ Persist your settings: `/data` must be a stable bind mount
 
 Everything the dashboard stores — the webUI login, router profiles, and all

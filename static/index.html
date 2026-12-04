@@ -314,6 +314,12 @@ svg text{user-select:none}
       <input type="text" id="a-host" placeholder="router IP (e.g. 192.0.2.1)">
       <input type="text" id="a-user" placeholder="username">
       <input type="password" id="a-pass" placeholder="password (only used to connect)">
+      <div style="display:flex;gap:10px;align-items:center">
+        <input type="text" id="a-port" placeholder="port (8728)" style="width:104px">
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer"
+               title="Talk to the router over RouterOS api-ssl (encrypted) instead of the plaintext API. Needs a certificate bound on the router: /ip service set api-ssl certificate=api-cert">
+          <input type="checkbox" id="a-tls"> encrypted (api-ssl)</label>
+      </div>
       <div style="display:flex;justify-content:flex-end;gap:8px">
         <button class="btn" id="a-save">Save &amp; connect</button>
       </div>
@@ -1065,6 +1071,7 @@ function fillProf(){const p=window._prof,list=p.profiles||[];
   `<div style="display:flex;align-items:center;gap:8px;border:1px solid var(--border);border-radius:8px;padding:6px 10px">`+
   `<div style="flex:1"><b>${escP(x.host)}</b>`+
   `<div class="sub">${escP(x.user)}`+
+  (x.tls?' · 🔒 api-ssl':'')+
   (x.name===p.active?' · <b>shown</b>':'')+
   (x.connected?' · <b style="color:#3fb950">collecting</b>':' · <span style="color:#d29922">offline</span>')+
   `</div></div>`+
@@ -1088,11 +1095,20 @@ function fillProf(){const p=window._prof,list=p.profiles||[];
    setTimeout(poll,600)})}
 async function openCfg(){await loadProf();fillProf();
  $('#a-host').value='';$('#a-user').value='';$('#a-pass').value='';
+ $('#a-port').value='';$('#a-tls').checked=false;
  $('#authdlg').showModal()}
 $('#cfgbtn').onclick=openCfg;
 $('#a-close').onclick=()=>$('#authdlg').close();
+// RouterOS puts api-ssl on 8729 by convention, so ticking the box offers the
+// matching port — but never overwrites a port that was actually typed.
+$('#a-tls').onchange=()=>{const f=$('#a-port'),want=$('#a-tls').checked?'8729':'8728';
+ if(!f.value||f.value==='8728'||f.value==='8729')f.value=want};
 $('#a-save').onclick=async()=>{
- const body={host:$('#a-host').value||'192.0.2.1',user:$('#a-user').value};
+ const body={host:$('#a-host').value||'192.0.2.1',user:$('#a-user').value,
+  tls:$('#a-tls').checked};
+ // port is always sent explicitly: an omitted one would silently inherit the
+// previous profile's value, which is exactly how tls ends up on 8728
+ body.port=$('#a-port').value.trim()||(body.tls?8729:8728);
  if($('#a-pass').value)body.password=$('#a-pass').value;   // saved under its host name
  await fetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},
   body:JSON.stringify(body)});
