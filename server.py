@@ -508,16 +508,34 @@ def router_ssl_fingerprint(api) -> str:
     """SHA-256 of the router's TLS certificate, for the log. The certificate is
     not verified (RouterOS presents a self-signed one), so the fingerprint is the
     only handle you have: note it once, and a different one in the logs later
-    means something other than your router answered."""
-    try:
-        proto = getattr(api, "protocol", None)
-        sock = getattr(proto, "sock", None) or getattr(proto, "stream", None)
-        der = sock.getpeercert(True) if hasattr(sock, "getpeercert") else None
-        if not der:
-            return "unavailable"
-        return hashlib.sha256(der).hexdigest().upper()
-    except Exception as e:
-        return f"unavailable ({e})"
+    means something other than your router answered.
+
+    The wrapper chain is walked instead of hard-coded (librouteros 4.2 nests
+    Api -> protocol -> transport -> sock, and that has already been renamed
+    once) — anything exposing getpeercert() wins. Never raises: this is a log
+    line, and a broken log line must not take a working connection down.
+    """
+    todo, seen = [(api, 0)], set()
+    while todo:
+        obj, depth = todo.pop()
+        if obj is None or id(obj) in seen or depth > 4:
+            continue
+        seen.add(id(obj))
+        get_peer = getattr(obj, "getpeercert", None)
+        if callable(get_peer):
+            try:
+                der = get_peer(True)
+            except Exception:
+                der = None
+            if der:
+                return hashlib.sha256(der).hexdigest().upper()
+        if isinstance(obj, (str, bytes, bytearray, int, float, bool)):
+            continue
+        for val in list(getattr(obj, "__dict__", {}).values()):
+            if not isinstance(val, (str, bytes, bytearray, int, float, bool,
+                                    list, tuple, dict, set, frozenset)):
+                todo.append((val, depth + 1))
+    return "unavailable"
 
 
 def router_ssl_wrapper(host: str):

@@ -130,12 +130,32 @@ else:
 
     class FakeApi:
         pass
-    fake = FakeApi()
-    fake.protocol = type("P", (), {"sock": tls})()
-    der = tls.getpeercert(True)
-    fp = server.router_ssl_fingerprint(fake)
-    check("logged fingerprint matches the certificate actually presented",
-          fp == hashlib.sha256(der).hexdigest().upper(), fp[:24])
+    expected = hashlib.sha256(tls.getpeercert(True)).hexdigest().upper()
+
+    def node(**attrs):
+        n = FakeApi()                       # instance attributes, as real objects have
+        for k, v in attrs.items():
+            setattr(n, k, v)
+        return n
+
+    # the real librouteros 4.2 shape: Api -> protocol -> transport -> sock
+    chain = node(protocol=node(transport=node(sock=tls)))
+    fp = server.router_ssl_fingerprint(chain)
+    check("fingerprint matches the certificate actually presented (real librouteros chain)",
+          fp == expected, fp[:24])
+    # a differently-named chain must work too: the point is not to hard-code
+    odd = node(anything=node(tls_socket=tls))
+    check("found through any attribute path, so a librouteros rename cannot blind it",
+          server.router_ssl_fingerprint(odd) == expected)
+    try:                        # the check that would have caught the original bug
+        from librouteros.api import Api
+        from librouteros.connections import SocketTransport
+        from librouteros.protocol import ApiProtocol
+        real = Api(ApiProtocol(SocketTransport(tls), "ASCII"))
+        check("works on a genuine librouteros object graph",
+              server.router_ssl_fingerprint(real) == expected)
+    except Exception as e:
+        print("SKIP real librouteros graph check:", e)
     check("fingerprint of a non-TLS connection degrades to a note, not a crash",
           "unavailable" in server.router_ssl_fingerprint(type("A", (), {})()))
     tls.close()
