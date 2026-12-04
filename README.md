@@ -263,13 +263,15 @@ connect to (browsers and Python ignore the common-name and read the SAN):
 /certificate export-certificate lan-ca      # writes lan-ca.crt (public CA cert)
 ```
 
-Then open **⚙ Router** → the router's row and press **upload CA**: pick the
-`lan-ca.crt` and the dashboard installs it under `data/certs/`, tells you what it
-is (`CN=lan-ca`, expiry, fingerprint) and — if the router's IP is in the form —
-connects to it right there to confirm this really is the CA behind that address.
-The **CA file** box also accepts a name you typed by hand, e.g. a file you copied
-into `data/certs/` yourself. Either way the profile then shows 🔒 verified and the
-log says:
+Then in **⚙ Router**, press **edit** on that router's row: host and username come
+back filled in (the password never leaves the server), so press **upload CA** and
+pick the `lan-ca.crt`. The dashboard installs it under `data/certs/`, tells you
+what it is (`CN=lan-ca`, expiry, fingerprint) and — the router's IP already being
+in the form — connects to it right there to confirm this really is the CA behind
+that address. Then **Save & connect**, still without typing a password: an
+existing profile keeps its own. The **CA file** box also accepts a name typed by
+hand, e.g. a file you copied into `data/certs/` yourself. Either way the profile
+then shows 🔒 verified and the log says:
 
 ```
 encrypted api-ssl to 192.168.1.1:8729 (VERIFIED against lan-ca.crt; sha256 0447…)
@@ -295,6 +297,11 @@ About that upload button, since it writes a file on the server:
 * Names are reduced to one plain word under `data/certs/` — a filename cannot put
   a file anywhere else — and the endpoint has a size ceiling. It sits behind the
   same login gate as every other `/api/` route.
+* **No router details are needed to install one**: a CA is public material, not a
+  credential, so the upload works before any router is configured. What *is* tied
+  to a router is the profile: saving one without typing a password keeps **that
+  router's** stored password instead of whichever one was saved last, so it is
+  impossible to graft one router's password onto another by leaving a box blank.
 
 ## ⚠️ Persist your settings: `/data` must be a stable bind mount
 

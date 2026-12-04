@@ -802,7 +802,7 @@ function setConn(on,err){
   b.innerHTML=(/credentials|not configured|invalid user|password/i.test(msg)?
    '⚠ Router login needed. <button class="btn" id="openauth">Enter credentials</button>':
    '⚠ Router not reachable: '+msg.replace(/</g,'&lt;'));
-  const oa=$('#openauth');if(oa)oa.onclick=openCfg;
+  const oa=$('#openauth');if(oa)oa.onclick=()=>openCfg();
   }else b.style.display='none';
 }
 function rate(s){return fmtBps(s.rx_bps)+' ↓ / '+fmtBps(s.tx_bps)+' ↑'}
@@ -1084,6 +1084,7 @@ function fillProf(){const p=window._prof,list=p.profiles||[];
   (x.connected?' · <b style="color:#3fb950">collecting</b>':' · <span style="color:#d29922">offline</span>')+
   `</div></div>`+
   (x.name===p.active?'':`<button class="btn p-use" data-name="${escP(x.name)}">Switch</button>`)+
+  `<button class="btn p-edit" data-name="${escP(x.name)}" title="Edit this router: host and username come back filled in (the password never does), so adding a CA is a file pick and a click">edit</button>`+
   `<button class="btn p-del" data-name="${escP(x.name)}" style="color:#ffb4ab;border-color:#6e2c2c">Delete</button></div>`
   ).join('')
   :'<div class="sub" style="padding:2px 2px 6px">No saved routers yet — add one below.</div>';
@@ -1091,6 +1092,7 @@ function fillProf(){const p=window._prof,list=p.profiles||[];
    await fetch('/api/profiles/use',{method:'POST',headers:{'content-type':'application/json'},
     body:JSON.stringify({name:el.dataset.name})});
    $('#authdlg').close();poll()});    // data already live — refresh right away
+ $('#prof-list').querySelectorAll('.p-edit').forEach(el=>el.onclick=()=>openCfg(el.dataset.name));
  $('#prof-list').querySelectorAll('.p-del').forEach(el=>el.onclick=async()=>{
    const n=el.dataset.name,act=window._prof.active===n;
    if(!confirm(act
@@ -1101,11 +1103,15 @@ function fillProf(){const p=window._prof,list=p.profiles||[];
    if(act){$('#authdlg').close()}   // banner now offers the fresh credentials form
    else{await loadProf();fillProf()}
    setTimeout(poll,600)})}
-async function openCfg(){await loadProf();fillProf();
- $('#a-host').value='';$('#a-user').value='';$('#a-pass').value='';
- $('#a-port').value='';$('#a-tls').checked=false;$('#a-ca').value='';$('#a-cai').textContent='';
+async function openCfg(name){await loadProf();fillProf();
+ // Opening a row edits THAT router: host/username/port come back from the server
+ // (passwords never do), so adding a CA is a file pick and a click, not a retype.
+ const x=(window._prof.profiles||[]).find(p=>p.name===name)||{};
+ $('#a-host').value=x.host||'';$('#a-user').value=x.user||'';$('#a-pass').value='';
+ $('#a-port').value=x.port||'';$('#a-tls').checked=!!x.tls;$('#a-ca').value=x.ca||'';
+ $('#a-cai').textContent=x.ca?`verifying with ${x.ca} — upload replaces it only if you confirm`:'';
  $('#authdlg').showModal()}
-$('#cfgbtn').onclick=openCfg;
+$('#cfgbtn').onclick=()=>openCfg();
 $('#a-close').onclick=()=>$('#authdlg').close();
 // RouterOS puts api-ssl on 8729 by convention, so ticking the box offers the
 // matching port — but never overwrites a port that was actually typed.

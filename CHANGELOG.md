@@ -1,6 +1,28 @@
 # Changelog
 
 ## 2026-12-04
+24. **Adding a CA to a saved router now takes no typing — and cannot steal a
+    password** — the upload button turned a sharp edge in `/api/config` into a
+    live bug: the whole point of the new flow is "open the router, drop the
+    `.crt`, save", which means the password box is empty by design. But
+    `api_config` built each profile by snapshotting the *flat* config keys, and
+    the flat keys hold whichever password was saved **last**: after touching two
+    routers, saving `.1` with an empty password box silently wrote router `.30`'s
+    password into `.1`'s profile (a connect that fails with "invalid credentials"
+    for a reason nobody would guess), and a blank username blanked the profile
+    entirely — `creds()` reads an empty user as *retire*, so that router just went
+    offline. Now an existing profile keeps its own secret unless the request
+    actually carries a new one, a blank username falls back to the stored one, a
+    brand-new profile is never handed some other router's password, and the flat
+    keys mirror the *active* profile rather than the last form submitted. To make
+    the path one click instead of a retype, each profile row gained **edit**:
+    `/api/profiles` also returns `port` now, and the dialog prefills
+    host/user/port/encrypted/CA from the server (passwords are never sent to the
+    browser) and notes which anchor is currently in use. `openCfg()` no longer
+    receives a MouseEvent from `onclick` as if it were a profile name. Covered by
+    `tests/test_profile_creds_unit.py`, which sets two routers with distinct
+    passwords and re-runs exactly the update the dialog sends — including the
+    reverse order that used to do the grafting.
 23. **Install a router's CA from the browser (`upload CA` button)** — turning on
     verification used to mean: export on the router, drag the file off the router's
     Files list, scp it into a root-owned folder on the server, then type its name

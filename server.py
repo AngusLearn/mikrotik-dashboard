@@ -2294,6 +2294,7 @@ def api_profiles_list():
     save_config(cfg)  # persist any migration
     return {"profiles": [{"name": n, "host": p.get("host", ""),
                           "user": p.get("user", ""),
+                          "port": p.get("port"),
                           "tls": bool(p.get("tls")),
                           "ca": (str(p.get("tls_ca") or "").split("/")[-1] or None),
                           "connected": connected_of(n)}
@@ -2368,7 +2369,26 @@ async def api_config(request: Request):
     # every saved credential set becomes a named profile (host is the name),
     # so an existing router can be switched back to without retyping anything
     name = str(body.get("name") or cfg.get("host") or "router")
-    cfg.setdefault("profiles", {})[name] = {k: cfg.get(k) for k in _PROFILE_KEYS}
+    pro = cfg.setdefault("profiles", {})
+    prev = pro.get(name) or {}
+    prof = {k: cfg.get(k) for k in _PROFILE_KEYS}
+    # The flat keys above hold whichever password was saved LAST — after touching
+    # two routers that is quite possibly the OTHER router's password. So an
+    # existing profile keeps its own secret unless this request actually supplies
+    # a new one, which is what makes "open a router, add a CA, save" safe.
+    if "password" not in body:
+        if prev.get("password"):
+            prof["password"] = prev["password"]          # this router's own, kept
+        elif pro and not prev:
+            prof["password"] = ""                        # new router: never another's
+        else:
+            prof["password"] = cfg.get("password") or ""  # legacy flat config
+    # and a blank username must never blank a working profile: creds() reads an
+    # empty user as "retire", so the router would silently go offline
+    if not str(prof.get("user") or "").strip() and prev.get("user"):
+        prof["user"] = prev["user"]
+    pro[name] = prof
+    cfg["user"], cfg["password"] = prof.get("user"), prof.get("password")
     cfg["active"] = name
     save_config(cfg)  # save_config chmods 600; never log secrets
     # A changed host/user/password under an existing profile name is picked up
