@@ -1,6 +1,29 @@
 # Changelog
 
 ## 2026-12-04
+25. **Trust anchors are stored under a content-derived name, not the uploaded
+    filename** — a live board proved why: both routers export their CA as
+    `lan-ca.crt`, the second upload landed on the first one's name, the operator
+    confirmed a "replace?" prompt that could not say what it would break, and
+    router `.1` silently lost its anchor while `.30`'s profile believed the same
+    file proved it. Two routers, one filename, one dead profile. `ca_store_name()`
+    now derives the name from the certificate itself — `<CN>-<sha256>[:12].crt` —
+    so distinct certificates cannot collide (the 409/`overwrite` dance is deleted
+    as unreachable: same bytes ⇒ same name ⇒ nothing to overwrite), a re-upload
+    reports `created:false` plus "already installed" instead of piling up copies,
+    and a hostile filename is not merely sanitised but *irrelevant*. Since nobody
+    can remember a hash, `GET /api/ca/list` returns every installed anchor with
+    subject, issuer, expiry and `used_by` (profiles whose `tls_ca` names it), and
+    the CA text box became a dropdown built from it, each option reading
+    `CN=lan-ca · expires … · used by 192.168.1.1`; non-anchor files in that
+    folder (the dashboard's own web certificate) are not offered. `caPick()` keeps
+    a saved profile's anchor selectable even if it cannot be parsed, because
+    silently dropping it would downgrade that router to unverified TLS without
+    asking. Tests rebuilt around the new contract, including the exact failure:
+    two different certificates uploaded under the name `lan-ca.crt` produce two
+    files and neither is overwritten, a CA+leaf upload normalises onto the CA's own
+    name, `used_by` follows the profile that points at it, and a `../../etc`
+    filename lands on the same safe name as the honest upload of the same bytes.
 24. **Adding a CA to a saved router now takes no typing — and cannot steal a
     password** — the upload button turned a sharp edge in `/api/config` into a
     live bug: the whole point of the new flow is "open the router, drop the

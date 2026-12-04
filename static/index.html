@@ -321,10 +321,12 @@ svg text{user-select:none}
           <input type="checkbox" id="a-tls"> encrypted (api-ssl)</label>
       </div>
       <div style="display:flex;gap:8px;align-items:center">
-        <input type="text" id="a-ca" placeholder="CA verifying the router cert (optional)"
-               title="Optional. Export the router's CA (/certificate export-certificate lan-ca) and upload it with the button beside this box, or name a file already in data/certs/. With it set the connection is refused unless the router proves it holds a certificate from that CA naming this IP — not just any encrypted answer, the right router. Leave empty to encrypt without verification.">
+        <select id="a-ca" style="flex:1;min-width:0"
+                title="Which certificate proves the router's identity. Choose one installed here, or upload the lan-ca.crt that /certificate export-certificate wrote on the router. With one chosen the connection is refused unless the router proves it holds a certificate from that CA naming this IP — not just any encrypted answer, the right router. 'no verification' still encrypts, but trusts whoever answers.">
+          <option value="">— no verification (encrypt only) —</option>
+        </select>
         <button class="btn" id="a-up" style="white-space:nowrap"
-                title="Upload the router's lan-ca.crt (the text file written by /certificate export-certificate). Only the public certificate is kept — a private key in the file is ignored. The dashboard then refuses any router that cannot prove it holds a certificate from that CA.">upload CA</button>
+                title="Upload the router's lan-ca.crt (the text file written by /certificate export-certificate). Only the public certificate is kept — a private key in the file is ignored. Stored under a name derived from the certificate itself, so two routers exporting the same filename cannot overwrite each other.">upload CA</button>
         <input type="file" id="a-caf" accept=".crt,.pem,.cer,text/plain" hidden>
       </div>
       <div id="a-cai" style="font-size:11px;color:var(--muted);line-height:1.45"></div>
@@ -1103,13 +1105,31 @@ function fillProf(){const p=window._prof,list=p.profiles||[];
    if(act){$('#authdlg').close()}   // banner now offers the fresh credentials form
    else{await loadProf();fillProf()}
    setTimeout(poll,600)})}
-async function openCfg(name){await loadProf();fillProf();
+async function loadCAs(){   // installed anchors: names are content hashes now, so
+ // the form has to offer them — nobody could type one from memory, and each
+ // option says what the certificate IS and who already trusts it
+ try{window._cas=(await (await fetch('/api/ca/list')).json()).anchors||[]}
+ catch(e){window._cas=[]}
+ const s=$('#a-ca'),keep=s.value;
+ s.innerHTML='<option value="">— no verification (encrypt only) —</option>'+
+  (window._cas).map(a=>`<option value="${escP(a.file)}">${escP(a.subject)} · expires ${escP(a.expires)}`
+   +(a.expired?' · EXPIRED':'')
+   +(a.used_by.length?' · used by '+escP(a.used_by.join(', ')):' · unused')+`</option>`).join('');
+ if([...s.options].some(o=>o.value===keep))s.value=keep}
+function caTls(){if($('#a-ca').value)$('#a-tls').checked=true}  // needs encryption
+function caPick(f){const s=$('#a-ca');
+ // an anchor named in a saved profile that is not in the list (unreadable here,
+ // say) must stay selectable, or the form would silently downgrade that router
+ if(f&&![...s.options].some(o=>o.value===f))
+  s.insertAdjacentHTML('beforeend',`<option value="${escP(f)}">${escP(f)} (not readable as a CA)</option>`);
+ s.value=f||'';caTls()}
+async function openCfg(name){await loadProf();await loadCAs();fillProf();
  // Opening a row edits THAT router: host/username/port come back from the server
  // (passwords never do), so adding a CA is a file pick and a click, not a retype.
  const x=(window._prof.profiles||[]).find(p=>p.name===name)||{};
  $('#a-host').value=x.host||'';$('#a-user').value=x.user||'';$('#a-pass').value='';
- $('#a-port').value=x.port||'';$('#a-tls').checked=!!x.tls;$('#a-ca').value=x.ca||'';
- $('#a-cai').textContent=x.ca?`verifying with ${x.ca} — upload replaces it only if you confirm`:'';
+ $('#a-port').value=x.port||'';$('#a-tls').checked=!!x.tls;caPick(x.ca||'');
+ $('#a-cai').textContent='';
  $('#authdlg').showModal()}
 $('#cfgbtn').onclick=()=>openCfg();
 $('#a-close').onclick=()=>$('#authdlg').close();
@@ -1117,32 +1137,29 @@ $('#a-close').onclick=()=>$('#authdlg').close();
 // matching port — but never overwrites a port that was actually typed.
 $('#a-tls').onchange=()=>{const f=$('#a-port'),want=$('#a-tls').checked?'8729':'8728';
  if(!f.value||f.value==='8728'||f.value==='8729')f.value=want};
-// naming a CA only makes sense on an encrypted connection, so it implies the box
-$('#a-ca').oninput=()=>{if($('#a-ca').value.trim())$('#a-tls').checked=true};
+// choosing an anchor only makes sense on an encrypted connection, so it implies the box
+$('#a-ca').onchange=caTls;
 // Uploading the anchor is the point of the field: the browser reads the text and
-// posts it (a .crt is ~1 KB, so no multipart parser on the server). The reply
-// says WHAT was installed and whether it actually matches the router typed
-// above — catching "wrong router's CA" here instead of in a failed poll later.
+// posts it (a .crt is ~1 KB, so no multipart parser on the server). The server
+// names the file after the CERTIFICATE, so two routers that both export
+// "lan-ca.crt" cannot overwrite each other's anchor, and the reply says whether
+// it matches the router in the form — catching "wrong router's CA" here instead
+// of in a failed poll later.
 $('#a-up').onclick=()=>$('#a-caf').click();
 $('#a-caf').onchange=async e=>{
  const f=e.target.files[0]; e.target.value=''; if(!f)return;
  const box=$('#a-cai'); box.style.color=''; box.textContent='uploading '+f.name+'…';
- const post=async ov=>{const r=await fetch('/api/ca/upload',{method:'POST',
-   headers:{'content-type':'application/json'},
-   body:JSON.stringify({name:f.name,pem:await f.text(),overwrite:ov,
-    host:$('#a-host').value.trim(),port:$('#a-port').value.trim()||8729})});
-  return r.json().catch(()=>({ok:false,error:'upload failed (HTTP '+r.status+')'}))};
- let j=await post(false);
- if(j&&!j.ok&&j.exists)      // replacing a trust anchor has to be a decision
-   j=confirm(j.error+'\n\nReplace it?')?await post(true)
-                                       :{ok:false,error:'kept the certificate already stored'};
+ const r=await fetch('/api/ca/upload',{method:'POST',headers:{'content-type':'application/json'},
+  body:JSON.stringify({name:f.name,pem:await f.text(),host:$('#a-host').value.trim(),
+   port:$('#a-port').value.trim()||8729})});
+ const j=await r.json().catch(()=>({ok:false,error:'upload failed (HTTP '+r.status+')'}));
  if(!j||!j.ok){box.style.color='var(--red)';box.textContent='⚠ '+((j&&j.error)||'upload failed');return}
- $('#a-ca').value=j.file;$('#a-ca').oninput();
+ await loadCAs(); caPick(j.file);
  const c=j.certs[0],h=$('#a-host').value.trim(),VERD={match:'✓ matches',mismatch:'✗ NOT the CA behind',
   refused:'✗ nothing on',unreachable:'· cannot reach','tls-error':'· not TLS on'};
  const verdict=j.match?(VERD[j.match]||j.match)+' '+h+':'+j.port:'';
  box.style.color=(j.warn||j.match==='mismatch'||j.match==='refused')?'var(--red)':'var(--dl)';
- box.textContent=`✓ ${j.file} — ${c.subject}, expires ${c.expires} (${c.days_left}d)`+
+ box.textContent=`✓ ${c.subject} — expires ${c.expires} (${c.days_left}d)`+
   (verdict?' · '+verdict:'')+(j.warn?'\n⚠ '+j.warn:j.note?'\n· '+j.note:'');};
 $('#a-save').onclick=async()=>{
  // No invented defaults: a blank IP used to fall back to the documentation

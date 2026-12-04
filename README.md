@@ -265,16 +265,17 @@ connect to (browsers and Python ignore the common-name and read the SAN):
 
 Then in **⚙ Router**, press **edit** on that router's row: host and username come
 back filled in (the password never leaves the server), so press **upload CA** and
-pick the `lan-ca.crt`. The dashboard installs it under `data/certs/`, tells you
-what it is (`CN=lan-ca`, expiry, fingerprint) and — the router's IP already being
-in the form — connects to it right there to confirm this really is the CA behind
-that address. Then **Save & connect**, still without typing a password: an
-existing profile keeps its own. The **CA file** box also accepts a name typed by
-hand, e.g. a file you copied into `data/certs/` yourself. Either way the profile
-then shows 🔒 verified and the log says:
+pick the `lan-ca.crt`. The dashboard stores it under `data/certs/`, tells you what
+it is (`CN=lan-ca`, expiry, fingerprint) and — the router's IP already being in the
+form — connects to it right there to confirm this really is the CA behind that
+address. Then **Save & connect**, still without typing a password: an existing
+profile keeps its own. Afterwards the **certificate** dropdown lists every installed
+anchor by subject, expiry and which routers already trust it, so switching a router
+onto it is a choice, not a filename to remember. The row then shows 🔒 verified and
+the log says:
 
 ```
-encrypted api-ssl to 192.168.1.1:8729 (VERIFIED against lan-ca.crt; sha256 0447…)
+encrypted api-ssl to 192.168.1.1:8729 (VERIFIED against lan-ca-4f2a430b6508.crt; sha256 0447…)
 ```
 
 A missing CA file, a certificate from another CA, or a name mismatch all fail
@@ -291,12 +292,18 @@ About that upload button, since it writes a file on the server:
 * A leaf certificate is not accepted as an anchor (it vouches for nothing); if you
   upload the CA and its leaf together, the CA is kept and the leaf is ignored,
   with a note saying which.
-* Re-uploading the same certificate is harmless. Uploading a **different** one
-  under a name already in use is refused until you confirm, because silently
-  replacing a trust anchor is precisely the thing this is meant to prevent.
-* Names are reduced to one plain word under `data/certs/` — a filename cannot put
-  a file anywhere else — and the endpoint has a size ceiling. It sits behind the
-  same login gate as every other `/api/` route.
+* **The stored filename comes from the certificate, not from your filename.**
+  RouterOS exports every router's CA as `lan-ca.crt`, so a name taken from the
+  upload would collide the moment a second router is added — and one upload would
+  silently replace another router's anchor. Stored names are
+  `<CN>-<sha256 of the certificate>.crt`, so different certificates can never
+  overwrite each other, and re-uploading the same one is a no-op that says so.
+  Tip: export with a distinct name per router anyway —
+  `/certificate export-certificate lan-ca file-name=lan-ca-router1` — it makes the
+  download easier to recognise.
+* Filenames cannot put a file anywhere outside `data/certs/` (they are derived from
+  content, and the browser's suggestion is cleaned regardless), and the endpoint has
+  a size ceiling. It sits behind the same login gate as every other `/api/` route.
 * **No router details are needed to install one**: a CA is public material, not a
   credential, so the upload works before any router is configured. What *is* tied
   to a router is the profile: saving one without typing a password keeps **that

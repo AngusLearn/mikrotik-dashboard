@@ -317,12 +317,13 @@ if OPENSSL:
 
     up = asyncio.run(server.api_ca_upload(UpReq(
         {"name": "lan-ca.crt", "pem": ca_pem, "host": "127.0.0.1", "port": good_port})))
-    check("upload installs the CA under data/certs/", up.get("ok") and
-          up["file"] == "lan-ca.crt", up.get("error") or up.get("file"))
+    ANCHOR = up.get("file", "")
+    check("upload installs the CA under data/certs/", up.get("ok")
+          and (CERTS_DIR / ANCHOR).is_file(), up.get("error") or ANCHOR)
     check("the stored file is what tls_ca resolves by name",
-          server.resolve_ca_bundle("lan-ca.crt").read_text().strip() == ca_pem.strip())
+          server.resolve_ca_bundle(ANCHOR).read_text().strip() == ca_pem.strip())
     check("the uploaded anchor actually verifies the router it was made for",
-          anchor_works("lan-ca.crt", "good") == "ok", anchor_works("lan-ca.crt", "good"))
+          anchor_works(ANCHOR, "good") == "ok", anchor_works(ANCHOR, "good"))
     check("the upload says which router it was checked against",
           up.get("match") == "match", f"{up.get('match')} :{up.get('port')}")
     inf = up["certs"][0]
@@ -334,34 +335,53 @@ if OPENSSL:
 
     # a RouterOS export wraps the passphrase-protected PRIVATE KEY in the same
     # file: the key must never reach the disk, the certificate must still work
+    # The stored name comes from the CERTIFICATE, not from the filename: RouterOS
+    # exports every router's CA as lan-ca.crt, so trusting the filename is exactly
+    # how one router's anchor silently replaces another's.
     combo = ca_pem + (pki / "ca.key").read_text()
-    # Re-uploading the SAME certificate is not a swap: no false alarm.
     up2 = asyncio.run(server.api_ca_upload(UpReq({"name": "lan-ca.crt", "pem": combo})))
-    check("re-uploading the same certificate is idempotent (no false alarm)",
-          up2.get("ok") and up2.get("file") == "lan-ca.crt", why(up2).get("error"))
-    stored = (CERTS_DIR / "lan-ca.crt").read_text()
+    check("the stored name is derived from the certificate, not the filename",
+          up2.get("file") == ANCHOR and ANCHOR != "lan-ca.crt"
+          and ANCHOR.startswith("test-lan-ca-") and len(ANCHOR) > len("test-lan-ca-.crt"),
+          ANCHOR)
+    stored = (CERTS_DIR / ANCHOR).read_text()
     check("a RouterOS export (cert + key) stores ONLY the public certificate",
           "PRIVATE KEY" not in stored and "BEGIN CERTIFICATE" in stored)
     check("and it says the key was dropped, rather than swallowing it silently",
           "private key" in (up2.get("note") or ""), up2.get("note"))
     check("the stripped file still works as an anchor",
-          anchor_works("lan-ca.crt", "good") == "ok", anchor_works("lan-ca.crt", "good"))
+          anchor_works(ANCHOR, "good") == "ok", anchor_works(ANCHOR, "good"))
+    again = asyncio.run(server.api_ca_upload(UpReq({"name": "lan-ca.crt", "pem": ca_pem})))
+    check("re-uploading the same certificate lands on the same name (no copies pile up)",
+          again.get("file") == ANCHOR and again.get("created") is False, again.get("file"))
+    check("and it says so instead of pretending something changed",
+          "already installed" in (again.get("note") or ""), again.get("note"))
 
-    # A DIFFERENT certificate under a stored name, though, is a security decision:
-    # silently swapping a trust anchor is exactly what this feature exists to avoid.
+    # Two DIFFERENT certificates sent under the SAME filename can therefore never
+    # collide — the exact shape of the two-router case that broke a live board.
     other_pem = (pki / "rogue.crt").read_text()      # look-alike, unrelated key
-    asyncio.run(server.api_ca_upload(UpReq({"name": "swap.crt", "pem": other_pem})))
-    swap = asyncio.run(server.api_ca_upload(UpReq({"name": "swap.crt", "pem": ca_pem})))
-    check("replacing a stored anchor with another certificate is refused",
-          getattr(swap, "status_code", None) == 409 and why(swap).get("exists"),
-          why(swap).get("error", "")[:70])
-    check("and the anchor on disk is left exactly as it was",
-          (CERTS_DIR / "swap.crt").read_text().strip() == other_pem.strip())
-    forced = asyncio.run(server.api_ca_upload(UpReq({"name": "swap.crt", "pem": ca_pem,
-                                                    "overwrite": True})))
-    check("replacing it on purpose works when actually asked for",
-          forced.get("ok") and (CERTS_DIR / "swap.crt").read_text().strip()
-          == ca_pem.strip(), forced.get("file"))
+    second = asyncio.run(server.api_ca_upload(UpReq({"name": "lan-ca.crt",
+                                                     "pem": other_pem})))
+    check("a different certificate cannot overwrite an installed anchor",
+          second.get("ok") and second.get("file") != ANCHOR, second.get("file"))
+    check("both files survive, each holding what it held",
+          (CERTS_DIR / ANCHOR).read_text().strip() == ca_pem.strip()
+          and "BEGIN CERTIFICATE" in (CERTS_DIR / second["file"]).read_text())
+
+    check("the upload reports which profiles already trust an anchor",
+          server.anchors_in_use(ANCHOR) == [], str(server.anchors_in_use(ANCHOR)))
+    asyncio.run(server.api_config(Req({"host": "192.0.2.9", "user": "api", "tls": True,
+                                       "tls_ca": ANCHOR})))
+    check("and 'used_by' names the profile pointing at it",
+          server.anchors_in_use(ANCHOR) == ["192.0.2.9"],
+          str(server.anchors_in_use(ANCHOR)))
+    lst = server.api_ca_list()["anchors"]
+    check("the anchor list offers every installed anchor with subject and expiry",
+          any(a["file"] == ANCHOR and a["subject"].startswith("CN=")
+              and a["days_left"] > 0 and a["used_by"] == ["192.0.2.9"] for a in lst),
+          [(a["file"], a["used_by"]) for a in lst])
+    check("and hides files in that folder which are not anchors",
+          all(a["file"] != "server.crt" for a in lst))
 
     # A leaf certificate cannot vouch for a router: alone it is refused, and with
     # its CA alongside it is left out instead of sinking the whole upload.
@@ -378,12 +398,14 @@ if OPENSSL:
           both.get("error") or both.get("certs"))
     check("and it says the leaf was left out, so the stored file is no mystery",
           "leaf" in (both.get("note") or "").lower(), both.get("note"))
-    check("the stored file is only the anchor",
-          (CERTS_DIR / "ca-plus-leaf.crt").read_text().strip() == ca_pem.strip())
+    check("the stored file is only the anchor (so it lands on the anchor's own name)",
+          both.get("file") == ANCHOR
+          and (CERTS_DIR / ANCHOR).read_text().strip() == ca_pem.strip(),
+          both.get("file"))
     check("an anchor installed this way is accepted by the config endpoint",
           asyncio.run(server.api_config(Req({"host": "192.0.2.9", "user": "api",
                                              "tls": True,
-                                             "tls_ca": "ca-plus-leaf.crt"}))).get("ok"))
+                                             "tls_ca": ANCHOR}))).get("ok"))
 
     bad = asyncio.run(server.api_ca_upload(UpReq({"name": "x.crt", "pem": "junk"})))
     check("junk is refused with an explanation",
@@ -405,11 +427,12 @@ if OPENSSL:
     check("a huge 'CA file' is refused (an upload endpoint needs a ceiling)",
           getattr(big, "status_code", None) == 413)
 
+    # A browser can claim any filename; it no longer decides anything at all.
     trav = asyncio.run(server.api_ca_upload(UpReq(
         {"name": "../../../../etc/evil.crt", "pem": ca_pem})))
-    check("a hostile filename cannot escape data/certs/",
-          "/" not in trav["file"] and (CERTS_DIR / trav["file"]).is_file(),
-          trav["file"])
+    check("a hostile filename changes nothing — the content names the file",
+          trav["file"] == ANCHOR and (CERTS_DIR / trav["file"]).resolve()
+          .is_relative_to(CERTS_DIR.resolve()), trav["file"])
     check("the uploaded name is usable as tls_ca straight away",
           asyncio.run(server.api_config(Req({"host": "192.0.2.9", "user": "api",
                                              "tls": True,

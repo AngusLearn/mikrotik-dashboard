@@ -592,14 +592,34 @@ def ca_dir() -> Path:
     return d
 
 
-def safe_ca_name(name: str) -> str:
-    """A browser filename is attacker-controlled text. Reduce it to one plain word
-    ending in .crt — no directories, no leading dots, nothing that could land a
-    file outside $DASH_BASE/certs however the upload describes itself."""
-    stem = str(name or "").replace("\\", "/").split("/")[-1]
+def _ca_slug(name: str, subject: str) -> str:
+    """Readable prefix for a stored anchor: the certificate's own CN, because that
+    is what a person recognises, falling back to the uploaded filename. Cleaned
+    either way — browser text cannot be allowed to carry directories."""
+    stem = (subject.split("=")[-1] if "=" in subject else str(subject)).strip()
+    stem = stem or str(name or "").replace("\\", "/").split("/")[-1]
     stem = re.sub(r"\.(crt|pem|cer|der)$", "", stem, flags=re.I)
     stem = re.sub(r"[^A-Za-z0-9._+-]", "_", stem).strip("._")
-    return (stem[:64] or "router-ca") + ".crt"
+    return (stem[:32] or "router-ca")
+
+
+def ca_store_name(blob: str, hint: str, subject: str) -> str:
+    """The stored filename comes from the certificate's CONTENT, never from the
+    name the browser supplied. RouterOS exports every router's CA as `lan-ca.crt`,
+    so a filename-chosen name collides the moment a second router is added, and one
+    upload silently replaces another router's anchor. A content address makes that
+    impossible, and makes re-uploading the same file land on the same name instead
+    of piling up copies."""
+    return "%s-%s.crt" % (_ca_slug(hint, subject),
+                          hashlib.sha256(blob.encode()).hexdigest()[:12])
+
+
+def anchors_in_use(ca_file: str) -> list:
+    """Which saved profiles point at this anchor — the answer the UI needs before
+    anything looks like it can be replaced."""
+    name = Path(str(ca_file)).name
+    return sorted(n for n, p in (load_config().get("profiles") or {}).items()
+                  if Path(str(p.get("tls_ca") or "")).name == name)
 
 
 def parse_ca_pem(text: str):
@@ -2444,21 +2464,21 @@ async def api_ca_upload(request: Request):
     except TLSConfigError as e:
         return JSONResponse({"ok": False, "error": str(e)}, 400)
     blob = "".join(b.strip() + "\n" for b in blocks)
-    name = safe_ca_name(body.get("name") or certs[0]["subject"] or "router-ca")
+    name = ca_store_name(blob, str(body.get("name") or ""), certs[0]["subject"])
     path = ca_dir() / name
-    if path.exists() and path.read_text(errors="replace") != blob \
-            and not body.get("overwrite"):
-        return JSONResponse({"ok": False, "exists": True, "file": name,
-                             "error": f"{name} already holds a DIFFERENT "
-                                      "certificate — replacing it means whatever "
-                                      "the old one vouched for is no longer "
-                                      "trusted"}, 409)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(blob)
-    tmp.chmod(0o644)                        # public material: root-owned 600 would
-    os.replace(tmp, path)                   # break a container running as another uid
-    log.info("installed trust anchor %s (%s, expires %s)", name,
-             certs[0]["subject"], certs[0]["expires"])
+    # content-addressed, so these bytes can only ever land on this one name: there
+    # is nothing to overwrite and no silently-replaced anchor to apologise for
+    fresh = not path.exists()
+    if fresh:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(blob)
+        tmp.chmod(0o644)                    # public material: root-owned 600 would
+        os.replace(tmp, path)               # break a container running as another uid
+        log.info("installed trust anchor %s (%s, expires %s)", name,
+                 certs[0]["subject"], certs[0]["expires"])
+    else:
+        log.info("trust anchor %s was already installed (%s)", name,
+                 certs[0]["subject"])
     match, port = None, None
     host = str(body.get("host") or "").strip()
     if host:                                # prove it against that router if we can
@@ -2475,11 +2495,35 @@ async def api_ca_upload(request: Request):
     if useless:
         notes.append(f"ignored {useless} leaf certificate(s): a certificate someone "
                      "else signed cannot vouch for the router")
-    return {"ok": True, "file": name, "certs": certs, "match": match, "port": port,
+    if not fresh:
+        notes.append("this certificate was already installed — nothing was written")
+    return {"ok": True, "file": name, "created": fresh, "certs": certs,
+            "used_by": anchors_in_use(name), "match": match, "port": port,
             "note": "; ".join(notes),
             "warn": (f"{expired[0]['subject']} expired {-expired[0]['days_left']} "
                      f"days ago — the router's own certificate will be refused"
                      if expired else "")}
+
+
+@app.get("/api/ca/list")
+def api_ca_list():
+    """The installed trust anchors, with what each one is and which profiles point
+    at it. Once the stored name is a content hash, nobody can remember or type it,
+    so the form has to offer the choice instead — the certificate's own subject is
+    the human handle. Files in this folder that are not anchors (the dashboard's
+    own web certificate) are simply not anchors, so they are not listed."""
+    out = []
+    for p in sorted(ca_dir().glob("*.crt")):
+        try:
+            _, info, _ = parse_ca_pem(p.read_text())
+        except TLSConfigError:
+            continue
+        out.append({"file": p.name, "subject": info[0]["subject"],
+                    "issuer": info[0]["issuer"], "expires": info[0]["expires"],
+                    "days_left": info[0]["days_left"], "expired": info[0]["expired"],
+                    "sha256": info[0]["sha256"], "certs": len(info),
+                    "used_by": anchors_in_use(p.name)})
+    return {"anchors": out}
 
 
 @app.post("/api/config/forget")
