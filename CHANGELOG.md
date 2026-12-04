@@ -15,7 +15,7 @@
     can remember a hash, `GET /api/ca/list` returns every installed anchor with
     subject, issuer, expiry and `used_by` (profiles whose `tls_ca` names it), and
     the CA text box became a dropdown built from it, each option reading
-    `CN=lan-ca · expires … · used by 192.168.1.1`; non-anchor files in that
+    `CN=lan-ca · expires … · used by 192.168.88.1`; non-anchor files in that
     folder (the dashboard's own web certificate) are not offered. `caPick()` keeps
     a saved profile's anchor selectable even if it cannot be parsed, because
     silently dropping it would downgrade that router to unverified TLS without

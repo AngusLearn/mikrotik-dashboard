@@ -136,7 +136,7 @@ bash scripts/make-tls.sh leaf           # a cert signed by it, for this host
 
 Both routes auto-include `localhost`, `127.0.0.1` and this machine's own IP as
 SAN entries; the dashboard is usually reached by IP and browsers ignore the CN,
-so extra names need `--host dash.home --ip 192.168.1.50`. Then reach it without
+so extra names need `--host dash.home --ip 192.168.88.20`. Then reach it without
 a port number by publishing 443 in the compose file: `- "443:8899"` →
 `https://<host>/`. (Never `443:443` — nothing inside the container listens on
 443, and a published port is not encryption: a port is a door number, the
@@ -157,7 +157,7 @@ in *who does the vouching and how often*:
 - **Self-signed**: the cert vouches for itself, so trust is granted per cert, per
   browser. You click through a warning on every device, and again after every
   reissue (the warning is the browser correctly saying "nobody told me this key
-  belongs to 192.168.1.50"). Fine for one laptop, annoying for a household.
+  belongs to 192.168.88.20"). Fine for one laptop, annoying for a household.
 - **Private CA**: you make a root key once and keep it on the dashboard host.
   Each client is told *once* to trust that root. From then on any cert the root
   signs is accepted — so renewing (every ~27 months) means re-running `leaf` and
@@ -193,13 +193,15 @@ has `api-ssl` (TLS, normally port 8729) — this dashboard can use it.
 **1. Router side, once per router (admin, e.g. Winbox terminal).** RouterOS will
 not self-sign a server certificate, so make a small CA first and sign with it —
 and put the address the dashboard connects to in the SAN (that is what a
-verifying client checks; harmless if you never enable verification):
+verifying client checks; harmless if you never enable verification). Every example
+here uses `192.168.88.1`, RouterOS's factory default — substitute the address your
+dashboard actually connects to, since a SAN is a claim about one specific address:
 
 ```
 /certificate add name=lan-ca common-name=lan-ca key-usage=key-cert-sign,crl-sign key-size=2048 days-valid=3650
 /certificate sign lan-ca
 :delay 5
-/certificate add name=api-cert common-name=mikrotik-api subject-alt-name=IP:192.168.1.1 key-size=2048 days-valid=3650 key-usage=tls-server
+/certificate add name=api-cert common-name=mikrotik-api subject-alt-name=IP:192.168.88.1 key-size=2048 days-valid=3650 key-usage=tls-server
 /certificate sign api-cert ca=lan-ca
 :delay 5
 /ip service set api-ssl certificate=api-cert
@@ -229,7 +231,7 @@ until you tick it. Connected profiles show 🔒 api-ssl in the list, and the log
 records each connection:
 
 ```
-encrypted api-ssl to 192.168.1.1:8729 (certificate NOT verified, sha256 9A2B…)
+encrypted api-ssl to 192.168.88.1:8729 (certificate NOT verified, sha256 9A2B…)
 ```
 
 **3. Optional — close the plaintext door:** once the log shows the 🔒 connection
@@ -255,7 +257,7 @@ connect to (browsers and Python ignore the common-name and read the SAN):
 # on the router — note the SAN; use the exact IP the dashboard connects to
 /ip service set api-ssl certificate=none
 /certificate remove api-cert
-/certificate add name=api-cert common-name=mikrotik-api subject-alt-name=IP:192.168.1.1 \
+/certificate add name=api-cert common-name=mikrotik-api subject-alt-name=IP:192.168.88.1 \
                key-size=2048 days-valid=3650 key-usage=tls-server
 /certificate sign api-cert ca=lan-ca
 :delay 5
@@ -275,7 +277,7 @@ onto it is a choice, not a filename to remember. The row then shows 🔒 verifie
 the log says:
 
 ```
-encrypted api-ssl to 192.168.1.1:8729 (VERIFIED against lan-ca-4f2a430b6508.crt; sha256 0447…)
+encrypted api-ssl to 192.168.88.1:8729 (VERIFIED against lan-ca-0a1b2c3d4e5f.crt; sha256 0447…)
 ```
 
 A missing CA file, a certificate from another CA, or a name mismatch all fail

@@ -706,7 +706,7 @@ def router_ssl_wrapper(host: str, ca: str | None = None):
 
     RouterOS detail that trips people up: the name check reads the certificate's
     subjectAltName, so the router cert must be issued with
-    `subject-alt-name=IP:192.168.1.1` — a common-name alone will not match.
+    `subject-alt-name=IP:192.168.88.1` — a common-name alone will not match.
     """
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     if ca:
