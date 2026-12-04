@@ -9,8 +9,21 @@ services:
     container_name: mikrotik-dashboard
     ports:
       - "8899:8899"
+      # HTTPS without a reverse proxy — the app terminates TLS itself once
+      # ./data/certs/server.crt + server.key exist. Make them on this host:
+      #   curl -O https://raw.githubusercontent.com/AngusLearn/mikrotik-dashboard/main/scripts/make-tls.sh
+      #   bash make-tls.sh ca   &&   bash make-tls.sh leaf      # or: make-tls.sh selfsigned
+      # then publish 443 so the URL needs no port:
+      #   - "443:8899"    -> https://<host>/
+      # "443:443" is always wrong here: nothing inside listens on 443, and a
+      # published port is not encryption — only a certificate is.
     volumes:
       - ./data:/data        # created on first up; image runs as root so it
                             # is writable without chown (unprivileged: add
                             # user: "1000:1000" and chown the folder)
+                            # certs/ inside here is what enables HTTPS
     restart: unless-stopped
+    # env:                     # only for non-default cert paths, or to force HTTP:
+    #   DASH_TLS_CERT: /data/certs/server.crt
+    #   DASH_TLS_KEY:  /data/certs/server.key
+    #   DASH_TLS_DISABLE: "1"

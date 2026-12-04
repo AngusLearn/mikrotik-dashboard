@@ -16,6 +16,7 @@ import os
 import re
 import secrets
 import sqlite3
+import ssl
 import threading
 import time
 from pathlib import Path
@@ -2300,6 +2301,128 @@ def index():
 app.mount("/static", StaticFiles(directory=APP / "static"), name="static")
 
 
+# --------------------------------------------------------------------------
+# HTTPS — TLS terminated in this process (no reverse proxy needed)
+# --------------------------------------------------------------------------
+# Without TLS the browser<->dashboard leg is cleartext: the login password, the
+# session cookie and every page (hostnames, MACs, IPs, connections) can be read
+# by anything tapping the LAN. TLS fixes that leg, and on OpenSSL >= 3.5 — the
+# version in python:3.12-slim (Debian trixie) and in any distro shipped in 2026 —
+# the TLS 1.3 key exchange already offers the HYBRID post-quantum group
+# X25519MLKEM768 (X25519 + ML-KEM-768) with no extra flags. So enabling https is
+# also the whole "PQC key exchange" box ticked for this leg. Measure it on a
+# running instance with:
+#     openssl s_client -connect HOST:PORT </dev/null 2>/dev/null \
+#         | grep 'Negotiated TLS1.3 group'      # -> X25519MLKEM768
+#
+# What TLS here does NOT cover: dashboard -> router. The RouterOS API on 8728 is
+# plaintext, so the router credentials this app sends there need /ip/service
+# set api-ssl (8729) to be encrypted as well.
+#
+# Certificates are made by scripts/make-tls.sh (private CA or plain self-signed);
+# $DASH_BASE/certs/server.crt + server.key are picked up automatically.
+
+TLS_AUTO_CERT = "certs/server.crt"
+TLS_AUTO_KEY = "certs/server.key"
+
+
+class TLSConfigError(RuntimeError):
+    """HTTPS was configured but is unusable. Deliberately fatal: a dashboard that
+    silently falls back to plaintext is worse than one that refuses to start,
+    because everyone believes it is encrypted."""
+
+
+def _tls_pair(cert, key, origin: str) -> tuple[Path, Path]:
+    cert, key = Path(str(cert)).expanduser(), Path(str(key)).expanduser()
+    for path, what in ((cert, "certificate"), (key, "private key")):
+        if not path.is_file():
+            raise TLSConfigError(f"{what} from {origin} does not exist: {path}")
+        if not os.access(path, os.R_OK):
+            raise TLSConfigError(f"{what} from {origin} is not readable: {path}")
+    return cert, key
+
+
+def _truthy(v: str | None) -> bool:
+    return str(v or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def resolve_tls(cert: str | None = None, key: str | None = None,
+                disable: bool = False) -> tuple[Path, Path] | None:
+    """Which certificate/key to serve, or None for plain HTTP.
+
+    Precedence: --tls-cert/--tls-key, then DASH_TLS_CERT/DASH_TLS_KEY, then an
+    auto-detected $DASH_BASE/certs/server.crt (+ .key). A half-configured pair is
+    an error, never a silent downgrade to HTTP. --no-tls / DASH_TLS_DISABLE wins
+    over everything (Docker users get an env knob, since the image has a CMD).
+    """
+    if disable or _truthy(os.environ.get("DASH_TLS_DISABLE")):
+        return None
+    env_cert, env_key = os.environ.get("DASH_TLS_CERT"), os.environ.get("DASH_TLS_KEY")
+    if cert and key:
+        return _tls_pair(cert, key, "--tls-cert/--tls-key")
+    if cert or key:
+        raise TLSConfigError("--tls-cert and --tls-key must be given together "
+                             f"(got only {'--tls-cert' if cert else '--tls-key'})")
+    if env_cert or env_key:
+        if not (env_cert and env_key):
+            raise TLSConfigError("DASH_TLS_CERT and DASH_TLS_KEY must be set together "
+                                 f"(got only DASH_TLS_{'CERT' if env_cert else 'KEY'})")
+        return _tls_pair(env_cert, env_key, "DASH_TLS_CERT/DASH_TLS_KEY")
+    auto_cert, auto_key = BASE / TLS_AUTO_CERT, BASE / TLS_AUTO_KEY
+    if auto_cert.exists() and auto_key.exists():
+        return _tls_pair(auto_cert, auto_key, f"auto-detect under {BASE}")
+    if auto_cert.exists() or auto_key.exists():
+        raise TLSConfigError(
+            f"incomplete auto-detected certificate in {BASE / 'certs'} — need both "
+            f"{TLS_AUTO_CERT} and {TLS_AUTO_KEY} (scripts/make-tls.sh makes them)")
+    return None
+
+
+def ssl_kwargs(cert: Path, key: Path, min_version: str = "1.2") -> dict:
+    """uvicorn kwargs for TLS. The SSLContext is built here rather than letting
+    uvicorn make it, so the protocol floor is explicit and the curve/group list
+    stays exactly what OpenSSL ships (that is what keeps X25519MLKEM768 offered)."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:
+        ctx.load_cert_chain(str(cert), str(key))
+    except ssl.SSLError as e:
+        raise TLSConfigError(f"cannot load {cert} + {key}: {e} "
+                             "(wrong key for this certificate, or a corrupt PEM?)") from e
+    ctx.minimum_version = (ssl.TLSVersion.TLSv1_3 if min_version == "1.3"
+                           else ssl.TLSVersion.TLSv1_2)
+    return {"ssl_context_factory": lambda config, default_factory: ctx}
+
+
+def cert_summary(path: Path) -> str:
+    """One-line 'who am I serving, and for how long' — a LAN cert nobody renews
+    is a padlock that dies quietly."""
+    try:
+        # ssl._ssl is the C module behind the ssl package (an attribute, not an
+        # importable submodule); this is the same decoder getpeercert() uses
+        decode = getattr(getattr(ssl, "_ssl", None), "_test_decode_cert", None)
+        if decode is None:
+            raise RuntimeError("no stdlib PEM decoder on this build")
+        info = decode(str(path))
+    except Exception as e:                       # private stdlib helper: nice
+        return f"{path.name} (details unreadable: {e})"   # logs, not a crash
+    names = [v for kind, v in info.get("subjectAltName", ())] or \
+            [v for s in info.get("subject", ()) for v in (s[-1],)]
+    out = ", ".join(names) or path.name
+    try:
+        from datetime import datetime, timezone
+        exp = datetime.strptime(info["notAfter"], "%b %d %H:%M:%S %Y %Z").replace(
+            tzinfo=timezone.utc)
+        days = (exp - datetime.now(timezone.utc)).days
+        out += f", expires {info['notAfter']} ({days}d left)"
+        if days < 0:
+            out += " — EXPIRED, browsers refuse this certificate"
+        elif days < 30:
+            out += " — re-run scripts/make-tls.sh leaf before it expires"
+    except Exception:
+        pass
+    return out
+
+
 if __name__ == "__main__":
     import sys
     import uvicorn
@@ -2315,6 +2438,17 @@ if __name__ == "__main__":
     ap.add_argument("--no-passwd", action="store_true",
                     help="remove the login account (next visit runs the setup wizard)")
     ap.add_argument("--port", type=int, default=8899)
+    ap.add_argument("--tls-cert", metavar="FILE",
+                    help="serve HTTPS with this certificate (default: $DASH_BASE/"
+                         "certs/server.crt if present, else plain HTTP). "
+                         "Make one: scripts/make-tls.sh selfsigned")
+    ap.add_argument("--tls-key", metavar="FILE",
+                    help="private key for --tls-cert (or DASH_TLS_CERT/DASH_TLS_KEY env)")
+    ap.add_argument("--no-tls", action="store_true",
+                    help="force plain HTTP even if a certificate is configured")
+    ap.add_argument("--tls-min-version", choices=("1.2", "1.3"), default="1.2",
+                    help="protocol floor when serving HTTPS (1.3 is stricter: no "
+                         "legacy clients, all modern browsers are fine)")
     args = ap.parse_args()
 
     if args.passwd_stdin:
@@ -2341,4 +2475,20 @@ if __name__ == "__main__":
             print("no account was set (setup wizard is already pending)")
         raise SystemExit(0)
 
-    uvicorn.run(app, host="0.0.0.0", port=args.port, log_level="info")
+    uv_kwargs: dict = {}
+    try:
+        pair = resolve_tls(args.tls_cert, args.tls_key, args.no_tls)
+    except TLSConfigError as e:
+        ap.error(str(e))
+    if pair:
+        try:
+            uv_kwargs = ssl_kwargs(pair[0], pair[1], args.tls_min_version)
+        except TLSConfigError as e:
+            ap.error(str(e))
+        log.info("HTTPS on https://0.0.0.0:%d — cert: %s", args.port, cert_summary(pair[0]))
+        log.info("post-quantum check: openssl s_client -connect <this-host>:%d "
+                 "</dev/null 2>/dev/null | grep 'Negotiated TLS1.3 group'", args.port)
+    else:
+        log.info("plain HTTP (no certificate configured) — login password and pages "
+                 "are readable to anyone on the LAN; see README 'HTTPS' to fix that")
+    uvicorn.run(app, host="0.0.0.0", port=args.port, log_level="info", **uv_kwargs)

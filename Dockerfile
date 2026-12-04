@@ -11,6 +11,7 @@ RUN pip install -r requirements.txt
 
 # app code only — never bake config.json/auth.json/databases into the image
 COPY server.py .
+COPY healthcheck.py .
 COPY static/ static/
 
 RUN useradd -r -u 1000 dash && mkdir -p /data && chown 1000:1000 /data
@@ -19,7 +20,9 @@ RUN useradd -r -u 1000 dash && mkdir -p /data && chown 1000:1000 /data
 # Prefer dropping privileges? keep `user: "1000:1000"` in compose and chown the folder.
 EXPOSE 8899
 
+# healthcheck.py tries https first, then http — see its docstring. The old inline
+# http-only check would mark a TLS-only container unhealthy and restart-loop it.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8899/login', timeout=4)" || exit 1
+  CMD ["python", "/app/healthcheck.py"]
 
 CMD ["python", "server.py", "--port", "8899"]

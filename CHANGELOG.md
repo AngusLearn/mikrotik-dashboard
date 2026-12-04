@@ -1,5 +1,35 @@
 # Changelog
 
+## 2026-12-04
+20. **HTTPS, terminated by the app itself — post-quantum key exchange included**
+    — the browser leg was cleartext HTTP (login password, session cookie and every
+    page readable to anything on the LAN), and the 3 Dec 2026 NSA/NIST/industry PQC
+    advisories made "at least encrypt it" worth acting on. `server.py` now serves
+    TLS directly: it auto-loads `$DASH_BASE/certs/server.crt` + `server.key` (in
+    Docker: `./data/certs/`, already a volume), with `--tls-cert/--tls-key`,
+    `DASH_TLS_CERT/DASH_TLS_KEY`, `--no-tls`/`DASH_TLS_DISABLE=1` and
+    `--tls-min-version 1.2|1.3` around it. Selection **fails closed**: a half-set
+    pair, unreadable file or key/cert mismatch aborts startup rather than silently
+    falling back to plaintext, and the startup log prints the served SAN plus days
+    to expiry (warns under 30 d). No curve/cipher list is overridden, so OpenSSL
+    ≥ 3.5 keeps offering the hybrid **X25519MLKEM768** group — measured, not
+    claimed: `openssl s_client` against a running instance reports
+    `Negotiated TLS1.3 group: X25519MLKEM768`, and the `Secure` cookie flag now
+    applies without a proxy (it already honoured `https`). New
+    `scripts/make-tls.sh` makes the certificates — `selfsigned` (one cert, per-
+    browser warnings) or `ca` + `leaf` (own root: import `ca.crt` once per client,
+    renew the leaf for ~0 client work), SAN auto-includes this host's IP because
+    browsers ignore CN — plus `check` (protocol/cipher/group/expiry/verdict) and
+    `trust` (per-OS import commands). `healthcheck.py` replaces the inline
+    http-only probe, which would have marked a TLS-only container unhealthy and
+    restart-looped it: it tries https unverified, then http, and any status < 500
+    is alive. Compose files document `- "443:8899"` (never `443:443`: a published
+    port is not encryption). New `tests/test_tls_unit.py`: 19 checks on precedence,
+    fail-closed paths, protocol floor, library capability; existing unit suites
+    unaffected. Documented in README ("HTTPS"), including why https here does NOT
+    cover the router leg — RouterOS API 8728 is still plaintext, fix is
+    `/ip service set api-ssl` (8729).
+
 ## 2026-11-08
 19. **Per-device traffic: lines are no longer stacked** — with `y.stacked` on,
     hiding any device silently moved EVERY layer drawn above it down and

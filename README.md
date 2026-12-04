@@ -47,6 +47,9 @@ any pool runs over 90% full).
 | `config.json` | your router address + login — **created when you save credentials in the web UI** (stored chmod 600) |
 | `auth.json` | web login password (hash only) — **only exists if you enabled login**, chmod 600 |
 | `history.db` | traffic history (SQLite, auto-pruned after `retention_hours`) |
+| `certs/server.crt` + `certs/server.key` | HTTPS certificate (under `$DASH_BASE`, i.e. `data/certs/` in Docker) — present means https, absent means http |
+| `scripts/make-tls.sh` | makes those certificates (private CA or self-signed) and probes a running dashboard for its TLS/PQC verdict |
+| `healthcheck.py` | container healthcheck, works over http or https |
 | `start.bat` | Windows one-click launcher |
 
 ## Quick start
@@ -97,6 +100,88 @@ All state (config, login, per-profile history) lives in `./data` (mounted at
 so the browser needs no internet; vendor-name lookups (OUI) download once when
 the container has internet and are skipped gracefully offline. On a Pi, consider
 `interval_seconds: 30` and a modest `retention_hours` to keep SD-card writes low.
+
+## HTTPS (worth the 3 minutes — and it is post-quantum by default)
+
+Served over plain HTTP, the dashboard is a cleartext window onto your LAN: the
+login password, the session cookie, and every page (device names, MACs, IPs,
+connections). Anyone tapping the same LAN — or a wifi neighbour — reads it.
+`server.py` can terminate TLS itself, so no nginx/Caddy is needed.
+
+Bonus, at no extra effort: with OpenSSL ≥ 3.5 (the `python:3.12-slim` image on
+Debian trixie, and any distro shipped in 2026) the TLS 1.3 key exchange uses the
+hybrid **X25519MLKEM768** group (X25519 + ML-KEM-768). That is the post-quantum
+key exchange the December 2026 NSA/NIST advisories tell everyone to turn on —
+you get it by turning on https, with no cipher tuning. Prove it, not believe it:
+
+```bash
+bash scripts/make-tls.sh check --host <dashboard-ip> --port 8899
+# TLS1.3 group   Negotiated TLS1.3 group: X25519MLKEM768
+# post-quantum   YES — hybrid ML-KEM key exchange in use
+```
+
+### Enabling it
+
+The app looks for `certs/server.crt` + `certs/server.key` under `$DASH_BASE` —
+in Docker that is `./data/certs/` in the compose folder, already a volume, so
+there is nothing to remap. Put the files there and restart; the startup log says
+which certificate is live and when it expires.
+
+```bash
+bash scripts/make-tls.sh selfsigned     # 1 command, warnings in browsers
+# — or, once per LAN, then a clean padlock on every device:
+bash scripts/make-tls.sh ca             # your own root CA (one time)
+bash scripts/make-tls.sh leaf           # a cert signed by it, for this host
+```
+
+Both routes auto-include `localhost`, `127.0.0.1` and this machine's own IP as
+SAN entries; the dashboard is usually reached by IP and browsers ignore the CN,
+so extra names need `--host dash.home --ip 192.168.1.50`. Then reach it without
+a port number by publishing 443 in the compose file: `- "443:8899"` →
+`https://<host>/`. (Never `443:443` — nothing inside the container listens on
+443, and a published port is not encryption: a port is a door number, the
+certificate is the lock.)
+
+Other switches: `--tls-cert/--tls-key` for other paths, `DASH_TLS_CERT` /
+`DASH_TLS_KEY` for the same in Docker, `DASH_TLS_DISABLE=1` or `--no-tls` to go
+back to HTTP, `--tls-min-version 1.3` to refuse legacy clients. A half-configured
+setup (cert without key, unreadable file, mismatched pair) aborts startup instead
+of quietly serving plaintext. Once TLS is on, the session cookie automatically
+gets its `Secure` flag.
+
+### Self-signed vs your own CA — the part people skip
+
+A certificate is only useful if something vouches for it. The two routes differ
+in *who does the vouching and how often*:
+
+- **Self-signed**: the cert vouches for itself, so trust is granted per cert, per
+  browser. You click through a warning on every device, and again after every
+  reissue (the warning is the browser correctly saying "nobody told me this key
+  belongs to 192.168.1.50"). Fine for one laptop, annoying for a household.
+- **Private CA**: you make a root key once and keep it on the dashboard host.
+  Each client is told *once* to trust that root. From then on any cert the root
+  signs is accepted — so renewing (every ~27 months) means re-running `leaf` and
+  restarting the app: no client is touched again. This is exactly what a public
+  CA does for `github.com`; you are the CA for your own LAN, which is also why
+  nothing about it needs a domain or the internet.
+
+Rules of the route: only `ca.crt` (the public half) is ever copied to a client.
+`ca.key` never leaves the dashboard folder — if it leaks, anyone can mint
+certificates your whole LAN trusts. `ca.crt` is public by design: it contains no
+secret, and an attacker seeing it learns nothing they can exploit.
+
+How to import the root on each client: `bash scripts/make-tls.sh trust` prints
+the commands for Linux (incl. Firefox's separate store), Windows, macOS and
+Android. Test without importing anything first:
+`curl --cacert data/certs/ca.crt https://localhost:8899/login`.
+
+### What https here does *not* cover
+
+The dashboard → router leg is still plaintext: RouterOS API on 8728 sends the
+router password in the clear on your LAN. That is the bigger fish, and it is
+fixed on the router: enable `/ip service set api-ssl disabled=no` (port 8729)
+and use TLS there too. HTTPS on the browser side and the router side are
+independent halves of the same path.
 
 ## ⚠️ Persist your settings: `/data` must be a stable bind mount
 

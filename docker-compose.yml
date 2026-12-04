@@ -5,9 +5,21 @@ services:
     container_name: mikrotik-dashboard
     ports:
       - "8899:8899"          # bind "127.0.0.1:8899:8899" if you front it with a proxy
+                             #
+                             # HTTPS without a proxy: the app terminates TLS itself
+                             # as soon as ./data/certs/server.crt + server.key exist
+                             # (make them with scripts/make-tls.sh). Then publish
+                             # 443 so the URL needs no port:
+                             #   - "443:8899"    -> https://<host>/
+                             # Never "443:443" — nothing inside listens on 443, and
+                             # a port number is not encryption.
     volumes:
-      - ./data:/data         # config.json, auth.json, history-*.db live here
+      - ./data:/data         # config.json, auth.json, history-*.db and certs/ live here
                              # (image runs as root; no chown needed. To run
                              #  unprivileged add: user: "1000:1000" + chown dir)
     restart: unless-stopped
+    # env:                   # only needed for non-default cert paths/names:
+    #   DASH_TLS_CERT: /data/certs/server.crt
+    #   DASH_TLS_KEY:  /data/certs/server.key
+    #   DASH_TLS_DISABLE: "1"   # force plain HTTP even with certs present
     # charts/telemetry of LAN routers only — no special caps needed
