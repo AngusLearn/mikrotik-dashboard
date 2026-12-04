@@ -45,6 +45,12 @@ DEFAULT_CONFIG = {
     # normally port 8729) instead of the plaintext API on 8728. Needs a
     # certificate bound on the router: /ip service set api-ssl certificate=<name>
     "tls": False,
+    # optional: a file under $DASH_BASE/certs (or an absolute path) holding the CA
+    # that signed the router's api-ssl certificate. With it set, the connection is
+    # REFUSED unless the router proves it holds a certificate from that CA and the
+    # IP/host you connect to appears in the certificate's SAN. Empty = encrypt
+    # without verification.
+    "tls_ca": "",
     "user": "",
     "password": "",
     "interval_seconds": 3,
@@ -57,7 +63,7 @@ DEFAULT_CONFIG = {
 }
 
 # keys a profile (and the flat active config) carries for connecting
-_PROFILE_KEYS = ("host", "user", "password", "port", "tls")
+_PROFILE_KEYS = ("host", "user", "password", "port", "tls", "tls_ca")
 
 
 def load_config() -> dict:
@@ -538,27 +544,49 @@ def router_ssl_fingerprint(api) -> str:
     return "unavailable"
 
 
-def router_ssl_wrapper(host: str):
-    """ssl_wrapper for librouteros: encrypts the router leg over api-ssl without
-    verifying the certificate.
+def resolve_ca_bundle(ca: str) -> Path:
+    """Where a profile's trust anchor lives: a name under $DASH_BASE/certs (so it
+    travels with the rest of the install and, in Docker, sits in the /data volume)
+    or an absolute path. Missing file is fatal for that profile on purpose —
+    silently dropping back to 'no verification' would turn a security setting into
+    a suggestion."""
+    p = Path(str(ca)).expanduser()
+    if not p.is_absolute():
+        p = BASE / "certs" / p.name           # names only: no ../ wandering
+    if not p.is_file():
+        raise TLSConfigError(
+            f"tls_ca='{ca}' but no such file (expected {p}) — export the router's "
+            "CA: /certificate export-certificate lan-ca  then copy lan-ca.crt there")
+    return p
 
-    RouterOS api-ssl needs a certificate bound on the router
-    (`/ip service set api-ssl certificate=api-cert`); with none bound it offers
-    only anonymous-DH ciphersuites, which Python refuses — so a failing
-    handshake usually means the router side is not set up, not this code.
-    Unverified TLS still beats plaintext (a passive tap no longer reads the router
-    password), but it cannot tell your router from an attacker with LAN position:
-    that is what the logged fingerprint is for. No SNI is sent: RouterOS has no
-    use for it and older builds are unhappy about it.
+
+def router_ssl_wrapper(host: str, ca: str | None = None):
+    """ssl_wrapper for librouteros, for the encrypted router leg (api-ssl).
+
+    Two modes, and the difference is authentication, not encryption:
+
+    * ca=None -> CERT_NONE. The session is encrypted, but nothing proves which
+      machine answered. RouterOS api-ssl certificates are self-signed by a local
+      CA, so there is no public anchor to check against.
+    * ca=<bundle> -> CERT_REQUIRED + hostname check. The router's certificate must
+      chain to that CA *and* name the IP/host being connected to, so a machine that
+      is not your router cannot take this session over.
+
+    RouterOS detail that trips people up: the name check reads the certificate's
+    subjectAltName, so the router cert must be issued with
+    `subject-alt-name=IP:192.168.1.1` — a common-name alone will not match.
     """
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if ca:
+        ctx.load_verify_locations(str(resolve_ca_bundle(ca)))
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.check_hostname = True
+        # server_hostname is what the name check compares against
+        return lambda sock: ctx.wrap_socket(sock, server_hostname=host)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-
-    def wrap(sock):
-        return ctx.wrap_socket(sock)
-
-    return wrap
+    # no SNI: RouterOS has no use for it and older builds are unhappy about it
+    return lambda sock: ctx.wrap_socket(sock)
 
 
 class RouterMonitor(threading.Thread):
@@ -606,22 +634,38 @@ class RouterMonitor(threading.Thread):
         from librouteros import connect
 
         tls = bool(creds.get("tls"))
+        ca = str(creds.get("tls_ca") or "")
         port = int(creds["port"])
-        kw = {"ssl_wrapper": router_ssl_wrapper(creds["host"])} if tls else {}
-        self.api = connect(
-            host=creds["host"],
-            port=port,
-            username=creds["user"],
-            password=creds["password"],
-            timeout=8,
-            **kw,
-        )
+        kw = {"ssl_wrapper": router_ssl_wrapper(creds["host"], ca or None)} if tls else {}
+        try:
+            self.api = connect(
+                host=creds["host"],
+                port=port,
+                username=creds["user"],
+                password=creds["password"],
+                timeout=8,
+                **kw,
+            )
+        except ssl.SSLError as e:
+            if not tls:
+                raise
+            # the two failure modes people actually hit, said in their terms
+            hint = (f"certificate did NOT verify against '{ca}' — the router cert must"
+                    " be signed by that CA and its subjectAltName must list this "
+                    "IP/host (re-issue on the router with subject-alt-name=IP:...)"
+                    if ca else
+                    "if the router shows certificate=none for api-ssl it offers only "
+                    "anonymous-DH ciphers; bind one: /ip service set api-ssl "
+                    "certificate=api-cert")
+            raise RuntimeError(f"{creds['host']}:{port} TLS handshake failed: {e} — {hint}") from e
         # force a round trip so bad auth fails here
         if api_fetch_all(self.api, "/system/resource") is None:
             raise RuntimeError("router api round-trip failed")
         if tls:
-            log.info("encrypted api-ssl to %s:%s (certificate NOT verified, sha256 %s)",
-                     creds["host"], port, router_ssl_fingerprint(self.api))
+            mode = f"VERIFIED against {resolve_ca_bundle(ca).name}" if ca \
+                else "certificate NOT verified"
+            log.info("encrypted api-ssl to %s:%s (%s; sha256 %s)",
+                     creds["host"], port, mode, router_ssl_fingerprint(self.api))
             if port == 8728:
                 log.warning("tls=true but port 8728 — api-ssl normally listens on "
                             "8729 (/ip service print shows which)")
@@ -2139,6 +2183,7 @@ def api_profiles_list():
     return {"profiles": [{"name": n, "host": p.get("host", ""),
                           "user": p.get("user", ""),
                           "tls": bool(p.get("tls")),
+                          "ca": (str(p.get("tls_ca") or "").split("/")[-1] or None),
                           "connected": connected_of(n)}
                          for n, p in cfg.get("profiles", {}).items()],
             "active": cfg.get("active", "")}
@@ -2197,6 +2242,17 @@ async def api_config(request: Request):
             return JSONResponse({"ok": False, "error": "port must be a number"}, 400)
     if "tls" in body:
         cfg["tls"] = bool(body["tls"])
+    if "tls_ca" in body:                    # "" clears it -> back to unverified TLS
+        cfg["tls_ca"] = str(body["tls_ca"] or "").strip()
+    if cfg.get("tls_ca") and not cfg.get("tls"):
+        return JSONResponse({"ok": False,
+                             "error": "tls_ca needs tls=true (verification only "
+                                      "means something on an encrypted connection)"}, 400)
+    if cfg.get("tls_ca"):                   # fail early, not on the next poll
+        try:
+            resolve_ca_bundle(cfg["tls_ca"])
+        except TLSConfigError as e:
+            return JSONResponse({"ok": False, "error": str(e)}, 400)
     # every saved credential set becomes a named profile (host is the name),
     # so an existing router can be switched back to without retyping anything
     name = str(body.get("name") or cfg.get("host") or "router")

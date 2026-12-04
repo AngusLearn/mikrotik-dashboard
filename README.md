@@ -190,13 +190,25 @@ default the dashboard talks to RouterOS over the **plaintext** API on 8728, so
 the router login and every reading cross your LAN in the clear. RouterOS also
 has `api-ssl` (TLS, normally port 8729) — this dashboard can use it.
 
-**1. Router side, once per router (admin, e.g. Winbox terminal):**
+**1. Router side, once per router (admin, e.g. Winbox terminal).** RouterOS will
+not self-sign a server certificate, so make a small CA first and sign with it —
+and put the address the dashboard connects to in the SAN (that is what a
+verifying client checks; harmless if you never enable verification):
 
 ```
-/certificate add name=api-cert common-name=mikrotik-api key-size=2048 days-valid=3650 key-usage=tls-server
+/certificate add name=lan-ca common-name=lan-ca key-usage=key-cert-sign,crl-sign key-size=2048 days-valid=3650
+/certificate sign lan-ca
+:delay 5
+/certificate add name=api-cert common-name=mikrotik-api subject-alt-name=IP:192.168.1.1 key-size=2048 days-valid=3650 key-usage=tls-server
+/certificate sign api-cert ca=lan-ca
+:delay 5
 /ip service set api-ssl certificate=api-cert
 /ip service set api-ssl disabled=yes; :delay 1; /ip service set api-ssl disabled=no
 ```
+
+Signing is asynchronous: signing the leaf before the CA is ready, or setting the
+service too early, gives `input does not match any value of ...` — wait and
+repeat that one line.
 
 Without a bound certificate `api-ssl` offers only anonymous-DH cipher suites —
 encrypted but unauthenticated, and refused by every modern client, so the
@@ -225,14 +237,44 @@ working, `/ip service set api disabled=yes` stops 8728 entirely (Winbox on 8291
 keeps working; anything else you run against the API on 8728 would need
 updating).
 
-Two honest limits. The certificate is **not verified** (RouterOS ships a
-self-signed one), so this gives encryption without authentication — a passive tap
-can no longer read the password, but an attacker already sitting on your LAN
-could still impersonate a router. The logged `sha256` fingerprint is your check:
-note it once, and a different fingerprint in the log means something else
-answered. And this leg is most likely TLS 1.2, so unlike the browser leg it gets
-no post-quantum key exchange — the win here is that the credentials stop
-travelling in cleartext.
+Two modes, and the difference is **authentication, not encryption**:
+
+* **encrypted (no CA file)** — the session is encrypted, so a passive tap can no
+  longer read the router password, but nothing proves *which* machine answered.
+  An attacker with a position on your LAN could still impersonate a router. The
+  logged `sha256` is your manual check: note it once, and a different one in the
+  log means something else answered.
+* **encrypted + CA file (`tls_ca`)** — the router must present a certificate
+  signed by that CA **and** naming the IP you connect to. Otherwise the connection
+  is refused outright, so a look-alike machine cannot take the session.
+
+To get the second mode, the router's certificate must name the address you
+connect to (browsers and Python ignore the common-name and read the SAN):
+
+```
+# on the router — note the SAN; use the exact IP the dashboard connects to
+/ip service set api-ssl certificate=none
+/certificate remove api-cert
+/certificate add name=api-cert common-name=mikrotik-api subject-alt-name=IP:192.168.1.1 \
+               key-size=2048 days-valid=3650 key-usage=tls-server
+/certificate sign api-cert ca=lan-ca
+:delay 5
+/ip service set api-ssl certificate=api-cert
+/certificate export-certificate lan-ca      # writes lan-ca.crt (public CA cert)
+```
+
+Copy `lan-ca.crt` into the dashboard's `data/certs/` (in Docker: the host folder
+mounted at `/data`), put its filename in the **CA file** field of the router form
+and save. The profile then shows 🔒 verified and the log says:
+
+```
+encrypted api-ssl to 192.168.1.1:8729 (VERIFIED against lan-ca.crt; sha256 0447…)
+```
+
+A missing CA file, a certificate from another CA, or a name mismatch all fail
+closed with a message saying what to fix — the connection never quietly drops
+back to unverified. Note one limit either way: this leg is TLS 1.2 (RouterOS does
+not offer 1.3), so unlike the browser leg it gets no post-quantum key exchange.
 
 ## ⚠️ Persist your settings: `/data` must be a stable bind mount
 

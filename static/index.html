@@ -320,6 +320,8 @@ svg text{user-select:none}
                title="Talk to the router over RouterOS api-ssl (encrypted) instead of the plaintext API. Needs a certificate bound on the router: /ip service set api-ssl certificate=api-cert">
           <input type="checkbox" id="a-tls"> encrypted (api-ssl)</label>
       </div>
+      <input type="text" id="a-ca" placeholder="CA file verifying the router cert (data/certs/, optional)"
+             title="Optional. Export the router's CA: /certificate export-certificate lan-ca, copy the .crt into data/certs/, then name it here. With it set the connection is refused unless the router proves it holds a certificate from that CA naming this IP — not just any encrypted answer, the right router. Leave empty to encrypt without verification.">
       <div style="display:flex;justify-content:flex-end;gap:8px">
         <button class="btn" id="a-save">Save &amp; connect</button>
       </div>
@@ -1071,7 +1073,7 @@ function fillProf(){const p=window._prof,list=p.profiles||[];
   `<div style="display:flex;align-items:center;gap:8px;border:1px solid var(--border);border-radius:8px;padding:6px 10px">`+
   `<div style="flex:1"><b>${escP(x.host)}</b>`+
   `<div class="sub">${escP(x.user)}`+
-  (x.tls?' · 🔒 api-ssl':'')+
+  (x.tls?(x.ca?' · 🔒 verified':' · 🔒 api-ssl'):'')+
   (x.name===p.active?' · <b>shown</b>':'')+
   (x.connected?' · <b style="color:#3fb950">collecting</b>':' · <span style="color:#d29922">offline</span>')+
   `</div></div>`+
@@ -1095,7 +1097,7 @@ function fillProf(){const p=window._prof,list=p.profiles||[];
    setTimeout(poll,600)})}
 async function openCfg(){await loadProf();fillProf();
  $('#a-host').value='';$('#a-user').value='';$('#a-pass').value='';
- $('#a-port').value='';$('#a-tls').checked=false;
+ $('#a-port').value='';$('#a-tls').checked=false;$('#a-ca').value='';
  $('#authdlg').showModal()}
 $('#cfgbtn').onclick=openCfg;
 $('#a-close').onclick=()=>$('#authdlg').close();
@@ -1103,15 +1105,21 @@ $('#a-close').onclick=()=>$('#authdlg').close();
 // matching port — but never overwrites a port that was actually typed.
 $('#a-tls').onchange=()=>{const f=$('#a-port'),want=$('#a-tls').checked?'8729':'8728';
  if(!f.value||f.value==='8728'||f.value==='8729')f.value=want};
+// naming a CA only makes sense on an encrypted connection, so it implies the box
+$('#a-ca').oninput=()=>{if($('#a-ca').value.trim())$('#a-tls').checked=true};
 $('#a-save').onclick=async()=>{
  const body={host:$('#a-host').value||'192.0.2.1',user:$('#a-user').value,
   tls:$('#a-tls').checked};
  // port is always sent explicitly: an omitted one would silently inherit the
 // previous profile's value, which is exactly how tls ends up on 8728
  body.port=$('#a-port').value.trim()||(body.tls?8729:8728);
+ body.tls_ca=$('#a-ca').value.trim();     // empty clears it (back to unverified)
  if($('#a-pass').value)body.password=$('#a-pass').value;   // saved under its host name
- await fetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},
+ const r=await fetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},
   body:JSON.stringify(body)});
+ const j=await r.json().catch(()=>({}));
+ // a rejected CA must be visible, not swallowed behind a closed dialog
+ if(j&&j.ok===false){showErr(j.error);return}
  $('#authdlg').close();setTimeout(poll,1500);};
 
 // ---- traffic analytics (ntopng-style: flows/hosts history, volume, protocols, ports, conversations)

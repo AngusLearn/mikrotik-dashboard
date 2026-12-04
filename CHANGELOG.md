@@ -1,6 +1,30 @@
 # Changelog
 
 ## 2026-12-04
+## 2026-12-04
+22. **Optional router identity verification (`tls_ca`)** — encrypt-only api-ssl
+    proves the session is private, nothing about who answered. A profile can now
+    name a CA file (under `$DASH_BASE/certs`, or absolute) and the connection
+    requires `CERT_REQUIRED` + hostname check: the router's certificate must chain
+    to that CA *and* list the connected IP/host in its SAN. `router_ssl_wrapper()`
+    branches on it and, when verifying, passes `server_hostname` (without it the
+    name check silently cannot happen); a configured-but-missing file is a hard
+    error with the export hint rather than a silent downgrade to CERT_NONE, and
+    SSL failures now say which half broke (chain vs name vs no cert bound on the
+    router). `/api/config` rejects `tls_ca` without `tls`, and rejects an
+    unresolvable file, both 400, before saving; the router form gains a CA field
+    that implies the encrypted checkbox, sends the value explicitly (so clearing
+    it actually clears it), and surfaces rejected saves instead of closing the
+    dialog on a 400. Profile rows distinguish 🔒 verified from 🔒 api-ssl and the
+    connect log says `VERIFIED against <file>`. Verified end to end by
+    `tests/test_api_ssl_unit.py`, which builds a mini CA and three leaves, then
+    shows the unverified client accepting all three (correct CA/wrong-name/rogue
+    key) while the verified client accepts only the right one and rejects the
+    other two — that contrast is the feature. RouterOS detail documented in README:
+    a verifying client reads SAN, not CN, so api-cert must be re-issued with
+    `subject-alt-name=IP:<address-used>`; `certificate=none` must be set before
+    the old cert can be removed.
+
 21. **Encrypted router connection via RouterOS `api-ssl`** — even with the browser
     leg on HTTPS, the dashboard→router half was plaintext: the RouterOS login and
     all telemetry crossed the LAN readable by anything on the wire (measured here:
