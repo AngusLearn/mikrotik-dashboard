@@ -8,6 +8,7 @@
 # self-signed (untrusted) certificate, and that the API accepts the flag/port.
 import asyncio
 import hashlib
+import json
 import os
 import shutil
 import socket
@@ -272,6 +273,165 @@ if OPENSSL:
                                         "tls": True, "tls_ca": str(ca_crt)})))
     check("/api/config accepts a real CA file",
           server.load_config()["tls_ca"] == str(ca_crt))
+
+    # ------------------------------------------------- uploading it from the browser
+    CERTS_DIR = Path(os.environ["DASH_BASE"]) / "certs"
+    ca_pem = ca_crt.read_text()
+    good_port = servers["good"].getsockname()[1]
+    rogue_port = servers["rogue"].getsockname()[1]
+
+    class UpReq:                    # api_ca_upload reads the raw body, like the UI
+        def __init__(self, obj):
+            self._b = obj
+
+        async def body(self):
+            return json.dumps(self._b).encode()
+
+    class RawReq:                   # for the oversize guard: bytes, not JSON
+        def __init__(self, raw):
+            self._raw = raw
+
+        async def body(self):
+            return self._raw
+
+    def why(r):
+        """Message from a JSONResponse the endpoint rejected with."""
+        try:
+            return json.loads(r.body)
+        except Exception:
+            return r if isinstance(r, dict) else {}
+
+    def anchor_works(fname, which):
+        """Connect to the fake router using ONLY the stored file, by name."""
+        wrap = server.router_ssl_wrapper("127.0.0.1",
+                                         str(CERTS_DIR / fname))
+        s = socket.create_connection(("127.0.0.1", servers[which].getsockname()[1]),
+                                     timeout=8)
+        try:
+            wrap(s).close()
+            return "ok"
+        except Exception as e:
+            return str(e)[:60]
+        finally:
+            s.close()
+
+    up = asyncio.run(server.api_ca_upload(UpReq(
+        {"name": "lan-ca.crt", "pem": ca_pem, "host": "127.0.0.1", "port": good_port})))
+    check("upload installs the CA under data/certs/", up.get("ok") and
+          up["file"] == "lan-ca.crt", up.get("error") or up.get("file"))
+    check("the stored file is what tls_ca resolves by name",
+          server.resolve_ca_bundle("lan-ca.crt").read_text().strip() == ca_pem.strip())
+    check("the uploaded anchor actually verifies the router it was made for",
+          anchor_works("lan-ca.crt", "good") == "ok", anchor_works("lan-ca.crt", "good"))
+    check("the upload says which router it was checked against",
+          up.get("match") == "match", f"{up.get('match')} :{up.get('port')}")
+    inf = up["certs"][0]
+    check("the reply names what was installed (subject, expiry)",
+          inf["subject"] == "CN=test-lan-ca" and inf["days_left"] > 0,
+          f"{inf['subject']} expires {inf['expires']}")
+    check("and its fingerprint, so it can be compared with the router's own",
+          len(inf["sha256"]) == 64, inf["sha256"][:16] + "…")
+
+    # a RouterOS export wraps the passphrase-protected PRIVATE KEY in the same
+    # file: the key must never reach the disk, the certificate must still work
+    combo = ca_pem + (pki / "ca.key").read_text()
+    # Re-uploading the SAME certificate is not a swap: no false alarm.
+    up2 = asyncio.run(server.api_ca_upload(UpReq({"name": "lan-ca.crt", "pem": combo})))
+    check("re-uploading the same certificate is idempotent (no false alarm)",
+          up2.get("ok") and up2.get("file") == "lan-ca.crt", why(up2).get("error"))
+    stored = (CERTS_DIR / "lan-ca.crt").read_text()
+    check("a RouterOS export (cert + key) stores ONLY the public certificate",
+          "PRIVATE KEY" not in stored and "BEGIN CERTIFICATE" in stored)
+    check("and it says the key was dropped, rather than swallowing it silently",
+          "private key" in (up2.get("note") or ""), up2.get("note"))
+    check("the stripped file still works as an anchor",
+          anchor_works("lan-ca.crt", "good") == "ok", anchor_works("lan-ca.crt", "good"))
+
+    # A DIFFERENT certificate under a stored name, though, is a security decision:
+    # silently swapping a trust anchor is exactly what this feature exists to avoid.
+    other_pem = (pki / "rogue.crt").read_text()      # look-alike, unrelated key
+    asyncio.run(server.api_ca_upload(UpReq({"name": "swap.crt", "pem": other_pem})))
+    swap = asyncio.run(server.api_ca_upload(UpReq({"name": "swap.crt", "pem": ca_pem})))
+    check("replacing a stored anchor with another certificate is refused",
+          getattr(swap, "status_code", None) == 409 and why(swap).get("exists"),
+          why(swap).get("error", "")[:70])
+    check("and the anchor on disk is left exactly as it was",
+          (CERTS_DIR / "swap.crt").read_text().strip() == other_pem.strip())
+    forced = asyncio.run(server.api_ca_upload(UpReq({"name": "swap.crt", "pem": ca_pem,
+                                                    "overwrite": True})))
+    check("replacing it on purpose works when actually asked for",
+          forced.get("ok") and (CERTS_DIR / "swap.crt").read_text().strip()
+          == ca_pem.strip(), forced.get("file"))
+
+    # A leaf certificate cannot vouch for a router: alone it is refused, and with
+    # its CA alongside it is left out instead of sinking the whole upload.
+    leaf_pem = (pki / "good.crt").read_text()
+    leafonly = asyncio.run(server.api_ca_upload(UpReq({"name": "leaf.crt",
+                                                       "pem": leaf_pem})))
+    check("a leaf certificate is refused as an anchor (it vouches for nothing)",
+          getattr(leafonly, "status_code", None) == 400
+          and "leaf" in why(leafonly).get("error", ""), why(leafonly).get("error", "")[:70])
+    both = asyncio.run(server.api_ca_upload(UpReq({"name": "ca-plus-leaf.crt",
+                                                   "pem": ca_pem + leaf_pem})))
+    check("a CA uploaded together with its leaf still installs the CA",
+          both.get("ok") and len(both.get("certs", [])) == 1,
+          both.get("error") or both.get("certs"))
+    check("and it says the leaf was left out, so the stored file is no mystery",
+          "leaf" in (both.get("note") or "").lower(), both.get("note"))
+    check("the stored file is only the anchor",
+          (CERTS_DIR / "ca-plus-leaf.crt").read_text().strip() == ca_pem.strip())
+    check("an anchor installed this way is accepted by the config endpoint",
+          asyncio.run(server.api_config(Req({"host": "192.0.2.9", "user": "api",
+                                             "tls": True,
+                                             "tls_ca": "ca-plus-leaf.crt"}))).get("ok"))
+
+    bad = asyncio.run(server.api_ca_upload(UpReq({"name": "x.crt", "pem": "junk"})))
+    check("junk is refused with an explanation",
+          getattr(bad, "status_code", None) == 400
+          and "certificate" in why(bad).get("error", "").lower(),
+          why(bad).get("error", "")[:70])
+    keyonly = asyncio.run(server.api_ca_upload(UpReq(
+        {"name": "x.crt", "pem": (pki / "ca.key").read_text()})))
+    check("a bare private key is refused and points at the CA export command",
+          getattr(keyonly, "status_code", None) == 400
+          and "export-certificate" in why(keyonly).get("error", ""),
+          why(keyonly).get("error", "")[:70])
+    empty = asyncio.run(server.api_ca_upload(UpReq({"name": "x.crt", "pem": "   "})))
+    check("an empty upload is refused", getattr(empty, "status_code", None) == 400)
+    notjson = asyncio.run(server.api_ca_upload(RawReq(b"just some bytes, not json")))
+    check("a body that is not JSON is refused, not crashed on",
+          getattr(notjson, "status_code", None) == 400)
+    big = asyncio.run(server.api_ca_upload(RawReq(b"x" * 70000)))
+    check("a huge 'CA file' is refused (an upload endpoint needs a ceiling)",
+          getattr(big, "status_code", None) == 413)
+
+    trav = asyncio.run(server.api_ca_upload(UpReq(
+        {"name": "../../../../etc/evil.crt", "pem": ca_pem})))
+    check("a hostile filename cannot escape data/certs/",
+          "/" not in trav["file"] and (CERTS_DIR / trav["file"]).is_file(),
+          trav["file"])
+    check("the uploaded name is usable as tls_ca straight away",
+          asyncio.run(server.api_config(Req({"host": "192.0.2.9", "user": "api",
+                                             "tls": True,
+                                             "tls_ca": trav["file"]}))).get("ok")
+          and server.load_config()["tls_ca"] == trav["file"], trav["file"])
+
+    mism = asyncio.run(server.api_ca_upload(UpReq(
+        {"name": "wrong-router.crt", "pem": ca_pem, "host": "127.0.0.1",
+         "port": rogue_port})))
+    check("uploading the WRONG router's CA is caught at once, not in a failed poll",
+          mism.get("match") == "mismatch", f"{mism.get('match')} :{mism.get('port')}")
+    closed = socket.socket()
+    closed.bind(("127.0.0.1", 0))
+    free = closed.getsockname()[1]
+    closed.close()
+    none = asyncio.run(server.api_ca_upload(UpReq(
+        {"name": "dark.crt", "pem": ca_pem, "host": "127.0.0.1", "port": free})))
+    check("an unreachable router is reported, never guessed at",
+          none.get("match") in ("refused", "unreachable"), none.get("match"))
+    check("no key material of any kind was written to data/certs/",
+          not any("PRIVATE KEY" in p.read_text() for p in CERTS_DIR.iterdir()))
+
     for s in servers.values():
         s.close()
 

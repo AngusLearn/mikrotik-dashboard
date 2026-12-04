@@ -1,7 +1,36 @@
 # Changelog
 
 ## 2026-12-04
-## 2026-12-04
+23. **Install a router's CA from the browser (`upload CA` button)** — turning on
+    verification used to mean: export on the router, drag the file off the router's
+    Files list, scp it into a root-owned folder on the server, then type its name
+    in a box. `/api/ca/upload` ends that. The browser reads the `.crt` as text and
+    posts it as JSON — a certificate is ~1 KB of base64, so no multipart parser
+    (and no new dependency) is warranted — and `parse_ca_pem()` feeds each block to
+    the same `SSLContext.load_verify_locations` the connection will use, so a file
+    that is accepted here is guaranteed to load there rather than failing on the
+    next poll. What it refuses, with the reason: no certificate (a bare key gets
+    the `export-certificate` command), junk, a non-JSON body, a >64 KB "CA file"
+    (413), and a leaf certificate, which cannot vouch for anything — uploading a CA
+    *plus* its leaf keeps the CA and notes the leaf was ignored, rather than
+    failing the whole upload. Private key blocks are stripped before anything
+    reaches disk, so the dashboard can verify a router but can never impersonate
+    one. Re-uploading the identical certificate is idempotent; uploading a
+    *different* one under a stored name is a 409 with `exists` until `overwrite`
+    is sent, because a silently swapped trust anchor is exactly the failure this
+    feature exists to prevent. Filenames are reduced to one plain word under
+    `$DASH_BASE/certs` (no traversal) and written atomically at 0644 — public
+    material. The reply is what makes it trustworthy instead of a black box:
+    subject/issuer/expiry/`days_left`/sha256 per certificate, and when the form
+    already names a router it probes `host:port` through the real verified wrapper
+    (`asyncio.to_thread`, so the event loop keeps polling) and returns
+    match/mismatch/refused/unreachable — so "wrong router's CA" is caught at
+    upload time. `ca_matches_router()` answers in words, never exceptions. The
+    router form shows all of it under the field, ticks *encrypted* itself, and a
+    refused upload stays visible instead of closing the dialog. Gated by the same
+    session middleware as every `/api/` route. Covered in
+    `tests/test_api_ssl_unit.py`: the wrong-anchor-mismatch and unreachable-router
+    verdicts are checked against live fake TLS endpoints, not mocked.
 22. **Optional router identity verification (`tls_ca`)** — encrypt-only api-ssl
     proves the session is private, nothing about who answered. A profile can now
     name a CA file (under `$DASH_BASE/certs`, or absolute) and the connection

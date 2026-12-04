@@ -263,9 +263,13 @@ connect to (browsers and Python ignore the common-name and read the SAN):
 /certificate export-certificate lan-ca      # writes lan-ca.crt (public CA cert)
 ```
 
-Copy `lan-ca.crt` into the dashboard's `data/certs/` (in Docker: the host folder
-mounted at `/data`), put its filename in the **CA file** field of the router form
-and save. The profile then shows 🔒 verified and the log says:
+Then open **⚙ Router** → the router's row and press **upload CA**: pick the
+`lan-ca.crt` and the dashboard installs it under `data/certs/`, tells you what it
+is (`CN=lan-ca`, expiry, fingerprint) and — if the router's IP is in the form —
+connects to it right there to confirm this really is the CA behind that address.
+The **CA file** box also accepts a name you typed by hand, e.g. a file you copied
+into `data/certs/` yourself. Either way the profile then shows 🔒 verified and the
+log says:
 
 ```
 encrypted api-ssl to 192.168.1.1:8729 (VERIFIED against lan-ca.crt; sha256 0447…)
@@ -275,6 +279,22 @@ A missing CA file, a certificate from another CA, or a name mismatch all fail
 closed with a message saying what to fix — the connection never quietly drops
 back to unverified. Note one limit either way: this leg is TLS 1.2 (RouterOS does
 not offer 1.3), so unlike the browser leg it gets no post-quantum key exchange.
+
+About that upload button, since it writes a file on the server:
+
+* Only `CERTIFICATE` blocks are stored. A RouterOS export wraps the
+  passphrase-encrypted **private key** in the same `.crt`; the key is dropped and
+  the reply says so. The dashboard can therefore *verify* a router but can never
+  *impersonate* one — it never holds router key material.
+* A leaf certificate is not accepted as an anchor (it vouches for nothing); if you
+  upload the CA and its leaf together, the CA is kept and the leaf is ignored,
+  with a note saying which.
+* Re-uploading the same certificate is harmless. Uploading a **different** one
+  under a name already in use is refused until you confirm, because silently
+  replacing a trust anchor is precisely the thing this is meant to prevent.
+* Names are reduced to one plain word under `data/certs/` — a filename cannot put
+  a file anywhere else — and the endpoint has a size ceiling. It sits behind the
+  same login gate as every other `/api/` route.
 
 ## ⚠️ Persist your settings: `/data` must be a stable bind mount
 

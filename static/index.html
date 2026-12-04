@@ -320,8 +320,14 @@ svg text{user-select:none}
                title="Talk to the router over RouterOS api-ssl (encrypted) instead of the plaintext API. Needs a certificate bound on the router: /ip service set api-ssl certificate=api-cert">
           <input type="checkbox" id="a-tls"> encrypted (api-ssl)</label>
       </div>
-      <input type="text" id="a-ca" placeholder="CA file verifying the router cert (data/certs/, optional)"
-             title="Optional. Export the router's CA: /certificate export-certificate lan-ca, copy the .crt into data/certs/, then name it here. With it set the connection is refused unless the router proves it holds a certificate from that CA naming this IP — not just any encrypted answer, the right router. Leave empty to encrypt without verification.">
+      <div style="display:flex;gap:8px;align-items:center">
+        <input type="text" id="a-ca" placeholder="CA verifying the router cert (optional)"
+               title="Optional. Export the router's CA (/certificate export-certificate lan-ca) and upload it with the button beside this box, or name a file already in data/certs/. With it set the connection is refused unless the router proves it holds a certificate from that CA naming this IP — not just any encrypted answer, the right router. Leave empty to encrypt without verification.">
+        <button class="btn" id="a-up" style="white-space:nowrap"
+                title="Upload the router's lan-ca.crt (the text file written by /certificate export-certificate). Only the public certificate is kept — a private key in the file is ignored. The dashboard then refuses any router that cannot prove it holds a certificate from that CA.">upload CA</button>
+        <input type="file" id="a-caf" accept=".crt,.pem,.cer,text/plain" hidden>
+      </div>
+      <div id="a-cai" style="font-size:11px;color:var(--muted);line-height:1.45"></div>
       <div style="display:flex;justify-content:flex-end;gap:8px">
         <button class="btn" id="a-save">Save &amp; connect</button>
       </div>
@@ -1097,7 +1103,7 @@ function fillProf(){const p=window._prof,list=p.profiles||[];
    setTimeout(poll,600)})}
 async function openCfg(){await loadProf();fillProf();
  $('#a-host').value='';$('#a-user').value='';$('#a-pass').value='';
- $('#a-port').value='';$('#a-tls').checked=false;$('#a-ca').value='';
+ $('#a-port').value='';$('#a-tls').checked=false;$('#a-ca').value='';$('#a-cai').textContent='';
  $('#authdlg').showModal()}
 $('#cfgbtn').onclick=openCfg;
 $('#a-close').onclick=()=>$('#authdlg').close();
@@ -1107,6 +1113,31 @@ $('#a-tls').onchange=()=>{const f=$('#a-port'),want=$('#a-tls').checked?'8729':'
  if(!f.value||f.value==='8728'||f.value==='8729')f.value=want};
 // naming a CA only makes sense on an encrypted connection, so it implies the box
 $('#a-ca').oninput=()=>{if($('#a-ca').value.trim())$('#a-tls').checked=true};
+// Uploading the anchor is the point of the field: the browser reads the text and
+// posts it (a .crt is ~1 KB, so no multipart parser on the server). The reply
+// says WHAT was installed and whether it actually matches the router typed
+// above — catching "wrong router's CA" here instead of in a failed poll later.
+$('#a-up').onclick=()=>$('#a-caf').click();
+$('#a-caf').onchange=async e=>{
+ const f=e.target.files[0]; e.target.value=''; if(!f)return;
+ const box=$('#a-cai'); box.style.color=''; box.textContent='uploading '+f.name+'…';
+ const post=async ov=>{const r=await fetch('/api/ca/upload',{method:'POST',
+   headers:{'content-type':'application/json'},
+   body:JSON.stringify({name:f.name,pem:await f.text(),overwrite:ov,
+    host:$('#a-host').value.trim(),port:$('#a-port').value.trim()||8729})});
+  return r.json().catch(()=>({ok:false,error:'upload failed (HTTP '+r.status+')'}))};
+ let j=await post(false);
+ if(j&&!j.ok&&j.exists)      // replacing a trust anchor has to be a decision
+   j=confirm(j.error+'\n\nReplace it?')?await post(true)
+                                       :{ok:false,error:'kept the certificate already stored'};
+ if(!j||!j.ok){box.style.color='var(--red)';box.textContent='⚠ '+((j&&j.error)||'upload failed');return}
+ $('#a-ca').value=j.file;$('#a-ca').oninput();
+ const c=j.certs[0],h=$('#a-host').value.trim(),VERD={match:'✓ matches',mismatch:'✗ NOT the CA behind',
+  refused:'✗ nothing on',unreachable:'· cannot reach','tls-error':'· not TLS on'};
+ const verdict=j.match?(VERD[j.match]||j.match)+' '+h+':'+j.port:'';
+ box.style.color=(j.warn||j.match==='mismatch'||j.match==='refused')?'var(--red)':'var(--dl)';
+ box.textContent=`✓ ${j.file} — ${c.subject}, expires ${c.expires} (${c.days_left}d)`+
+  (verdict?' · '+verdict:'')+(j.warn?'\n⚠ '+j.warn:j.note?'\n· '+j.note:'');};
 $('#a-save').onclick=async()=>{
  const body={host:$('#a-host').value||'192.0.2.1',user:$('#a-user').value,
   tls:$('#a-tls').checked};

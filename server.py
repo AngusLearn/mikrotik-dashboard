@@ -6,6 +6,8 @@ Read-only by default. Talks to the RouterOS API (port 8728).
 Optional device pause/resume (block) only when allow_control=true.
 """
 import argparse
+import asyncio
+import base64
 import getpass
 import hashlib
 import hmac
@@ -558,6 +560,116 @@ def resolve_ca_bundle(ca: str) -> Path:
             f"tls_ca='{ca}' but no such file (expected {p}) — export the router's "
             "CA: /certificate export-certificate lan-ca  then copy lan-ca.crt there")
     return p
+
+
+# --------------------------------------------------------------------------
+# Trust anchors installed from the browser (see /api/ca/upload)
+# --------------------------------------------------------------------------
+MAX_CA_BYTES = 64 * 1024          # a CA certificate is ~1 KB; a "CA file" that
+                                  # is not is an attack or a mistake, not data
+_PEM_CERT = re.compile(r"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+?"
+                       r"-----END CERTIFICATE-----")
+_PEM_KEY = re.compile(r"-----BEGIN (?:ENCRYPTED )?(?:RSA |EC |DSA |OPENSSH )?"
+                      r"PRIVATE KEY-----")
+_PEM_BODY = re.compile(r"-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----",
+                       re.S)
+
+
+_DN_ABBREV = {"commonName": "CN", "organizationName": "O", "organizationalUnitName": "OU",
+              "emailAddress": "email", "countryName": "C", "stateOrProvinceName": "ST",
+              "localityName": "L"}
+
+
+def _dn(name) -> str:
+    """OpenSSL's name ((('commonName','lan-ca'),),) -> 'CN=lan-ca', the way
+    `openssl x509 -subject` writes it, because that is what a user compares."""
+    return "/".join(f"{_DN_ABBREV.get(k, k)}={v}" for rdn in name for k, v in rdn)
+
+
+def ca_dir() -> Path:
+    d = BASE / "certs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def safe_ca_name(name: str) -> str:
+    """A browser filename is attacker-controlled text. Reduce it to one plain word
+    ending in .crt — no directories, no leading dots, nothing that could land a
+    file outside $DASH_BASE/certs however the upload describes itself."""
+    stem = str(name or "").replace("\\", "/").split("/")[-1]
+    stem = re.sub(r"\.(crt|pem|cer|der)$", "", stem, flags=re.I)
+    stem = re.sub(r"[^A-Za-z0-9._+-]", "_", stem).strip("._")
+    return (stem[:64] or "router-ca") + ".crt"
+
+
+def parse_ca_pem(text: str):
+    """Split an uploaded CA file into (blocks to keep, what each one is, how many
+    were unusable).
+
+    Each block is parsed with the very call the connection uses
+    (SSLContext.load_verify_locations), so a file that parses here is guaranteed
+    to load there — no second, drifting idea of what a certificate is. Only blocks
+    OpenSSL will actually trust are kept: uploading a CA together with the leaf it
+    signed is a normal thing to do, and the leaf is not an anchor, so it is left
+    out instead of making the whole upload fail. Raises TLSConfigError with what
+    to do instead when nothing usable was found."""
+    blocks = _PEM_CERT.findall(text)
+    if not blocks:
+        raise TLSConfigError(
+            "no certificate found in that file"
+            + (" — it holds a private key, and the dashboard only needs to VERIFY "
+               "the router; export the CA instead: /certificate export-certificate "
+               "lan-ca" if _PEM_KEY.search(text) else
+               " — upload the text .crt written by /certificate export-certificate "
+               "(not a .der, .zip or a key)"))
+    kept, out, useless = [], [], 0
+    for i, block in enumerate(blocks, 1):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        try:
+            ctx.load_verify_locations(cadata=block + "\n")
+            parsed = ctx.get_ca_certs()
+            der = base64.b64decode(re.sub(r"\s", "", _PEM_BODY.search(block).group(1)))
+        except Exception as e:
+            raise TLSConfigError(f"certificate #{i} does not parse: {e}")
+        if not parsed:      # a leaf: signed by someone else, so it vouches for nothing
+            useless += 1
+            continue
+        kept.append(block)
+        for c in parsed:
+            left = (ssl.cert_time_to_seconds(c["notAfter"]) - time.time()) / 86400
+            out.append({"subject": _dn(c["subject"]), "issuer": _dn(c["issuer"]),
+                        "expires": c["notAfter"], "days_left": int(left),
+                        "expired": left < 0,
+                        "sha256": hashlib.sha256(der).hexdigest().upper()})
+    if not kept:
+        raise TLSConfigError(
+            f"none of the {len(blocks)} certificate(s) can vouch for a router: they "
+            "are leaf certificates, signed by a CA that was not included. Upload "
+            "the CA: /certificate export-certificate lan-ca")
+    return kept, out, useless
+
+
+def ca_matches_router(path: Path, host: str, port: int) -> str:
+    """Answer 'is this really that router's CA?' now, in the browser, instead of
+    one failed poll later. Words, never exceptions: match | mismatch | refused |
+    unreachable | tls-error."""
+    import socket
+    try:
+        s = socket.create_connection((host, int(port)), timeout=4)
+    except (OSError, ValueError):
+        return "unreachable"
+    try:
+        router_ssl_wrapper(host, str(path))(s).close()
+        return "match"
+    except ssl.SSLError as e:              # verification failed = wrong anchor
+        return "mismatch" if "CERTIFICATE_VERIFY_FAILED" in str(e) else "tls-error"
+    except ConnectionRefusedError:
+        return "refused"
+    except OSError:
+        return "unreachable"
+    finally:
+        s.close()
 
 
 def router_ssl_wrapper(host: str, ca: str | None = None):
@@ -2264,6 +2376,77 @@ async def api_config(request: Request):
     # sampler right away instead of waiting for the supervisor pass.
     start_monitor(name)
     return {"ok": True}
+
+
+@app.post("/api/ca/upload")
+async def api_ca_upload(request: Request):
+    """Install a router trust anchor from the browser, instead of copying a file
+    onto the server with scp/Winbox and typing its name.
+
+    The browser sends the file's TEXT as JSON: a .crt is ~1 KB of base64, so this
+    avoids pulling in a multipart parser (and its dependency) for one field.
+    Only CERTIFICATE blocks are ever stored — a RouterOS export wraps the
+    passphrase-protected private key in the same file, and a key has no business
+    on a dashboard whose only job is to VERIFY the router, never to present a
+    client certificate. And a stored anchor is replaced only on purpose: silently
+    swapping a trust anchor is exactly what this feature is meant to prevent.
+    """
+    raw = await request.body()
+    if len(raw) > MAX_CA_BYTES:
+        return JSONResponse({"ok": False,
+                             "error": f"{len(raw)} bytes is not a CA certificate "
+                                      "(they are about 1 KB) — wrong file?"}, 413)
+    try:
+        body = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        return JSONResponse({"ok": False, "error": "send JSON {name, pem}"}, 400)
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "send JSON {name, pem}"}, 400)
+    pem = str(body.get("pem") or "")
+    if not pem.strip():
+        return JSONResponse({"ok": False, "error": "that file is empty"}, 400)
+    keys = len(_PEM_KEY.findall(pem))       # reported, never stored
+    try:
+        blocks, certs, useless = parse_ca_pem(pem)
+    except TLSConfigError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, 400)
+    blob = "".join(b.strip() + "\n" for b in blocks)
+    name = safe_ca_name(body.get("name") or certs[0]["subject"] or "router-ca")
+    path = ca_dir() / name
+    if path.exists() and path.read_text(errors="replace") != blob \
+            and not body.get("overwrite"):
+        return JSONResponse({"ok": False, "exists": True, "file": name,
+                             "error": f"{name} already holds a DIFFERENT "
+                                      "certificate — replacing it means whatever "
+                                      "the old one vouched for is no longer "
+                                      "trusted"}, 409)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(blob)
+    tmp.chmod(0o644)                        # public material: root-owned 600 would
+    os.replace(tmp, path)                   # break a container running as another uid
+    log.info("installed trust anchor %s (%s, expires %s)", name,
+             certs[0]["subject"], certs[0]["expires"])
+    match, port = None, None
+    host = str(body.get("host") or "").strip()
+    if host:                                # prove it against that router if we can
+        try:
+            port = int(body.get("port") or 8729)
+        except (TypeError, ValueError):
+            port = 8729
+        match = await asyncio.to_thread(ca_matches_router, path, host, port)
+    expired = [c for c in certs if c["expired"]]
+    notes = []
+    if keys:
+        notes.append(f"dropped {keys} private key block(s) — only the public "
+                     "certificate is stored")
+    if useless:
+        notes.append(f"ignored {useless} leaf certificate(s): a certificate someone "
+                     "else signed cannot vouch for the router")
+    return {"ok": True, "file": name, "certs": certs, "match": match, "port": port,
+            "note": "; ".join(notes),
+            "warn": (f"{expired[0]['subject']} expired {-expired[0]['days_left']} "
+                     f"days ago — the router's own certificate will be refused"
+                     if expired else "")}
 
 
 @app.post("/api/config/forget")
